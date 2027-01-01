@@ -32,7 +32,7 @@ import torch
 import hflash
 from aio.m4.dev_diag_720 import build_dev_diag_batch
 from aio.m4.m5_trainer import M5_TRAIN_SEED_MAX, M5_TRAIN_SEED_MIN
-from aio.m5_search.engine import build_batch_for_search_ticket
+from aio.m6.curriculum_defs import build_batch_for_search_ticket
 from aio.m6.b3_fastpath import replay_shared_prehistory_then_expand
 from aio.m6.day1_curriculum import (
     DAY1_GAMMA,

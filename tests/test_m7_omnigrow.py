@@ -31,8 +31,8 @@ from aio.bench_v2 import load_bench_v2_controller
 from aio.m2_net import AIOM2Controller, AIOM2Net, encode_public_obs_m2_dual, save_aio_m2_ckpt
 from aio.m4.dev_v2 import load_dev_v2_controller
 from aio.m4.wiring_v1_bridge import build_v1_events_from_wiring, build_v1_point_table_from_wiring
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import compute_outer_pi_sp_mask
 from aio.m7 import (
     FORBIDDEN_DEPLOY_KEY_FRAGMENTS,
     M7_ADAPTER_VERSION,

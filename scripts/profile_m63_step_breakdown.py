@@ -60,7 +60,7 @@ if str(_REPO_ROOT) not in sys.path:
 import aio.m6.trainer as m6_tr
 from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m2_net import AIOM2Controller, AIOM2Net
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     _SEARCH_LINEAR_SHAPE_DIMS,
     SearchDistillConfig,
     SearchTicket,

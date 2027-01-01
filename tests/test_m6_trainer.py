@@ -27,8 +27,8 @@ import pytest
 import torch
 
 from aio.m4.m5_trainer import M5Ticket, build_hflash_batch_for_ticket
-from aio.m5_search.engine import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.curriculum_defs import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import compute_outer_pi_sp_mask
 from aio.m6 import (
     AIOM6PublicController,
     M6AuxPhysicsHeads,
@@ -2930,7 +2930,7 @@ def test_phase1_omniplan_subset_rollout_matches_step_by_step(
 # ==============================================================================
 def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path) -> None:
     from aio.m4.m5_trainer import _deck_pick, _mix_hash, _mix_hash_legacy_8b
-    from aio.m5_search.engine import _SEARCH_LINEAR_FAMILY_DECK, sample_search_ticket
+    from aio.m6.curriculum_defs import _SEARCH_LINEAR_FAMILY_DECK, sample_search_ticket
 
     # 1. Zero 8-byte-prefix collisions on `_mix_hash` for all long shared-prefix tag groups
     tag_groups = (
@@ -3600,7 +3600,7 @@ def test_phase2_anchor_fork_and_explore_window_end_to_end(
 # SISO (1x1 / 1x1_dv / 2x1 / 2x2) Training Coverage & Pure-DEV 1x1 Diagnostic
 # ==============================================================================
 def test_siso_ticket_coverage_rates_cli_and_m5_legacy_compat() -> None:
-    from aio.m5_search.engine import (
+    from aio.m6.curriculum_defs import (
         _SEARCH_LINEAR_SHAPE_DIMS,
         _SEARCH_LINEAR_SHAPE_SLOTS_SISO_20,
         sample_search_ticket,

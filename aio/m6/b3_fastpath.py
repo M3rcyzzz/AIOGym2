@@ -62,7 +62,7 @@ from aio.m2_net import (
 )
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m4.m5_trainer import _incumbent_prehistory_action
-from aio.m5_search.teacher_bank import (
+from aio.m6.curriculum_defs import (
     compute_art3_identifiable_mask,
     compute_obs_clean_mask,
     compute_outer_pi_sp_mask,

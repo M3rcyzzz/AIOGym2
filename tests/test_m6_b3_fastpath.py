@@ -42,7 +42,7 @@ from aio.m2_env import AdaptiveCausalOracleM2, extract_fault_targets_m2
 from aio.m2_net import AIOM2Controller, encode_public_obs_m2_dual
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m4.m5_trainer import _build_training_prior, _incumbent_prehistory_action
-from aio.m5_search.teacher_bank import (
+from aio.m6.curriculum_defs import (
     compute_art3_identifiable_mask,
     compute_obs_clean_mask,
     compute_outer_pi_sp_mask,
@@ -93,7 +93,7 @@ from aio.m6.model import (
     slew_action_to_box_v2,
 )
 from aio.m6.trainer import _repeat_prior_disclosure_mask, _slice_obs_rows
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from hflash.core.step import observe as hflash_observe, step as hflash_step
 from hflash.core.types import ProcessBatch, SimState
 from hflash.protocol.obs import permute_action

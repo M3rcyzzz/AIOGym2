@@ -32,8 +32,13 @@ from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES, build_dev_diag_batch, score_dev_report_0_100
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m4.m5_trainer import _build_training_prior, _clean_metric_json, _cosine_lr, _incumbent_prehistory_action, _resolve_device, save_torch_atomic, write_text_atomic
-from aio.m5_search.engine import SearchBatchPrefetcher, SearchTicket, build_batch_for_search_ticket, sample_search_ticket
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.curriculum_defs import (
+    SearchBatchPrefetcher,
+    SearchTicket,
+    build_batch_for_search_ticket,
+    compute_outer_pi_sp_mask,
+    sample_search_ticket,
+)
 from aio.m6.model import M6ObsTracker, extract_m6_step_features
 from aio.m6.privileged import (
     M6PrivConfig, M6PrivState, M6PrivTeacher, cat_priv_states, compute_gae_advantages,

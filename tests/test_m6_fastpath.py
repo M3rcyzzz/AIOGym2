@@ -28,8 +28,8 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import aio.m6.trainer as m6_tr
 from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m2_net import AIOM2Net, encode_public_obs_m2_dual
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import compute_outer_pi_sp_mask
 from aio.m6.controller import AIOM6PublicController
 from aio.m6.model import (
     CF_M6,

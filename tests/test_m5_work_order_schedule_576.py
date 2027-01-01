@@ -21,6 +21,7 @@ Covers all 5 #576 P0 engineering deliverables:
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -66,7 +67,7 @@ from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
 from hflash.bench.runner import PublicRunner
 from hflash.bench.suites import SUITES as HFLASH_BENCH_SUITES
 from hflash.control.baselines import Hold
-from hflash.core.step import observe, reset
+from hflash.core.step import observe, reset, step as hflash_step
 from hflash.core.types import FaultSpec, view_fields
 from hflash.plants import prior as PR
 from hflash.wiring import (
@@ -705,3 +706,85 @@ def test_cli_return_segment_steps_full_eval_every_and_e2e_smoke(tmp_path: Path) 
             assert req_k in row, f"Missing {req_k!r} in metrics.jsonl row"
         if int(row["aux_comparable_edges"]) == 0:
             assert row["aux_prior_conflict_rate"] is None
+
+
+def test_linear_wired_training_builtin_sp_coverage_and_hflash_parity() -> None:
+    """Linear wired training generates ~20–40% built_in_sp ports (pure + 3-way mixed) with exact Hflash parity."""
+    tcfg = M5TrainConfig(
+        batch=16,
+        max_batch_24=16,
+        max_batch_48=8,
+        steps=64,
+        max_prehistory=16,
+        use_work_order=True,
+        seed=5009,
+    )
+    role_counts: Counter[int] = Counter()
+    unit_cats: Counter[str] = Counter()
+    shapes_seen: set[str] = set()
+    lin_batches_checked = 0
+
+    for step_i in range(60):
+        tk = sample_v50_ticket(step_i, tcfg)
+        if tk.domain != "hflash_linear":
+            continue
+        batch, st0, wo_meta = build_hflash_batch_for_ticket(tk, steps=64, device="cpu")
+        assert batch.wiring_spec is not None
+        assert wo_meta["wired"] is True
+        shapes_seen.add(tk.shape)
+
+        mvm = batch.c["mvm"] > 0.5
+        rid = batch.wiring_spec.role_id
+        for u in range(batch.n):
+            u_roles: set[int] = set()
+            for m in range(batch.nmv):
+                if bool(mvm[u, m].item()):
+                    r = int(rid[u, m].item())
+                    role_counts[r] += 1
+                    u_roles.add(r)
+            if u_roles == {ROLE_BUILT_IN_SP}:
+                unit_cats["pure_built_in_sp"] += 1
+            elif {ROLE_BUILT_IN_SP, ROLE_DIRECT_ACTUATOR, ROLE_OUTER_PI_SP}.issubset(u_roles):
+                unit_cats["3way_mixed"] += 1
+            elif ROLE_BUILT_IN_SP in u_roles:
+                unit_cats["2way_built_in_sp"] += 1
+            else:
+                unit_cats["no_built_in_sp"] += 1
+
+        if lin_batches_checked < 3:
+            batch_rep, _st_rep, _wm_rep = build_hflash_batch_for_ticket(tk, steps=64, device="cpu")
+            assert batch_rep.wiring_spec is not None
+            assert torch.equal(batch.wiring_spec.role_id, batch_rep.wiring_spec.role_id)
+            assert torch.equal(batch.wiring_spec.kp, batch_rep.wiring_spec.kp)
+
+            obs0 = observe(batch, st0, 0, units="normalized", unpaired=False)
+            pr0 = _build_training_prior(obs0, prior_mode="full", seed=tk.env_seed, device=torch.device("cpu"))
+            sys0 = extract_static_sysid_targets(batch, st0, k_handover=0, device=torch.device("cpu"))
+            diag0 = compute_prior_aux_diagnostics(pr0, sys0)
+            assert diag0["aux_prior_conflict_edges"] == 0
+            if diag0["by_role"]["built_in_sp"]["links"] > 0:
+                if tk.family != "strong_nonlinear":
+                    assert diag0["by_role"]["built_in_sp"]["prior_known_rate"] == pytest.approx(1.0)
+                assert diag0["by_role"]["built_in_sp"]["conflicts"] == 0
+
+            st_run = st0.clone()
+            for t_i in range(6):
+                act = torch.full((batch.n, batch.nmv), 0.1 if (t_i % 2 == 0) else -0.05)
+                st_run, out_i = hflash_step(batch, st_run, act, t_i, guard_mode="adaptive_fast", calm=False, unpermute=True)
+                assert torch.isfinite(out_i.loss).all()
+                assert torch.isfinite(st_run.y).all()
+
+        lin_batches_checked += 1
+        if lin_batches_checked >= 12:
+            break
+
+    total_active_ports = sum(role_counts.values())
+    assert total_active_ports > 500
+    assert shapes_seen == {"12x5", "24x10", "48x20"}
+    bi_frac = role_counts[ROLE_BUILT_IN_SP] / float(total_active_ports)
+    dir_frac = role_counts[ROLE_DIRECT_ACTUATOR] / float(total_active_ports)
+    opi_frac = role_counts[ROLE_OUTER_PI_SP] / float(total_active_ports)
+    assert 0.20 <= bi_frac <= 0.40, f"Expected built_in_sp active port fraction in [0.20, 0.40], got {bi_frac:.3f}"
+    assert dir_frac >= 0.25 and opi_frac >= 0.25
+    assert unit_cats["pure_built_in_sp"] >= 10
+    assert unit_cats["3way_mixed"] >= 2, f"Expected 3-way mixed units (built_in_sp+direct+outer_pi), got {unit_cats}"

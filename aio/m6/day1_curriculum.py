@@ -52,7 +52,7 @@ from aio.m4.m5_trainer import (
     _train_seed,
     _u64_float,
 )
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     _HAS_MOTHER_GRAPH,
     _SEARCH_LINEAR_SHAPE_DIMS,
     _SEARCH_MECH_PLANT_DECK,

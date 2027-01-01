@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timedelta, timezone
+import math
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 import torch
+from torch import nn
 
 from aio.m4.core_v5 import (
     M5_SIZES,
@@ -48,17 +50,13 @@ from aio.m4.m5_controller import (
     load_m5_deploy_checkpoint,
     make_m5_control_v1_session,
 )
+from aio.m4.m5_trainer import save_m5_deploy_checkpoint
 from aio.m4.obs_v2 import F_CV_V2, F_MV_V2, MV_IDX, ObsV2Step
 from aio.m4.temporal_v5 import IntentWorkingMemory, intent_memory_dim
 from aio.m4.wiring_v1_bridge import (
     build_v1_events_from_wiring,
     build_v1_point_table_from_wiring,
     extract_step_transport_receipt,
-)
-from aio.m5_search.policy_init import (
-    FORBIDDEN_DEPLOY_KEY_SUBSTRINGS,
-    apply_safe_near_zero_action_init,
-    export_deploy_actor_checkpoint,
 )
 from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.runner import PublicRunner
@@ -531,8 +529,22 @@ def _measure_dev_linear_12x5_push_out(policy: M5Policy, batch: Any, *, steps: in
     return sum(unit_pcts) / max(1, len(unit_pcts)), max_abs
 
 
+def _apply_near_zero_action_init(policy: M5Policy, *, gain: float = 3e-6) -> None:
+    """Scale M5Policy action heads to N(0, gain / sqrt(d_in)) with zero bias for cold-start test."""
+    heads: list[nn.Linear] = [policy.mu_head]
+    if policy.act_init_head is not None:
+        heads.append(policy.act_init_head)
+    for ref_blk in policy.refine_steps:
+        heads.append(ref_blk.act_proj)
+    with torch.no_grad():
+        for head in heads:
+            nn.init.normal_(head.weight, mean=0.0, std=float(gain) / math.sqrt(float(max(1, int(head.in_features)))))
+            if head.bias is not None:
+                nn.init.zeros_(head.bias)
+
+
 def test_cold_start_safety_and_nonzero_step1_gradients() -> None:
-    """`apply_safe_near_zero_action_init(3e-6)` -> `|mu| < 1e-3`, `0.000%` push-out, & 100% nonzero step-1 grads."""
+    """Near-zero action head init (`gain=3e-6`) -> `|mu| < 1e-3`, `0.000%` push-out, & 100% nonzero step-1 grads."""
     batch = build_dev_diag_batch("dev-linear-12x5", n_scale=1.0, steps=128, device="cpu")
     for size in ("tiny", "small"):
         torch.manual_seed(5001)
@@ -545,7 +557,7 @@ def test_cold_start_safety_and_nonzero_step1_gradients() -> None:
                 use_intent_memory=True,
             )
         )
-        apply_safe_near_zero_action_init(pol, gain=3e-6)
+        _apply_near_zero_action_init(pol, gain=3e-6)
         push_pct, max_abs = _measure_dev_linear_12x5_push_out(pol, batch, steps=128)
         assert push_pct == 0.0, f"size={size}: expected 0.000% cold-start push-out, got {push_pct:.4f}%"
         assert max_abs < 1e-3, f"size={size}: expected |mu| < 1e-3, got {max_abs:.6f}"
@@ -565,7 +577,7 @@ def test_cold_start_safety_and_nonzero_step1_gradients() -> None:
                 use_intent_memory=True,
             )
         )
-        apply_safe_near_zero_action_init(pol, gain=3e-6)
+        _apply_near_zero_action_init(pol, gain=3e-6)
         mu, log_std, _ = pol.forward_sequence(obs_seq, prior, dt)
         assert float(mu.detach().abs().max()) < 1e-3
         loss = (0.5 * ((mu - target) / log_std.exp()).pow(2) + log_std).mean()
@@ -825,12 +837,13 @@ def test_deploy_export_controller_and_control_v1_replay_parity(tmp_path: Path) -
 
     # 1. Export deploy actor checkpoint + verify zero forbidden keys
     ckpt_path = tmp_path / "m5_v43_intent_actor.pt"
-    export_deploy_actor_checkpoint(pol, ckpt_path, meta={"pr": "v4.3-pr3-intent"})
+    save_m5_deploy_checkpoint(ckpt_path, pol, step_idx=1, extra_meta={"pr": "v4.3-pr3-intent"})
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    assert M5Config.from_dict(raw["cfg"]) == cfg
+    assert M5Config.from_dict(raw["config"]) == cfg
     assert any(k.startswith("intent_mem.") for k in raw["state_dict"])
+    forbidden_frags = ("critic", "value_head", "priv", "aux", "ema", "search", "oracle", "teacher", "price", "sysid")
     for k in raw["state_dict"]:
-        for frag in FORBIDDEN_DEPLOY_KEY_SUBSTRINGS:
+        for frag in forbidden_frags:
             assert frag not in k.lower(), f"Forbidden fragment {frag!r} in deploy key {k!r}"
 
     # Also verify M5TrainWrapper.export_deploy_state_dict keeps intent_mem & strips aux/critic

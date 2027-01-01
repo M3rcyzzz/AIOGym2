@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import torch
 
-from aio.m5_search.engine import SearchTicket
+from aio.m6.curriculum_defs import SearchTicket
 from aio.m6.model import (
     CF_M6,
     FORBIDDEN_DEPLOY_KEY_FRAGMENTS,

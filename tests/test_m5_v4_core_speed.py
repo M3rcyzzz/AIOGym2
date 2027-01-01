@@ -62,13 +62,9 @@ from aio.m4.m5_controller import (
     compute_public_write_auth_and_clip,
     load_m5_deploy_checkpoint,
 )
+from aio.m4.m5_trainer import save_m5_deploy_checkpoint
 from aio.m4.obs_v2 import F_PRIOR_V2, slice_obs_v2_step
 from aio.m4.temporal_v5 import LEARNED_PAIR_SUMMARY_DIM
-from aio.m5_search.policy_init import (
-    export_deploy_actor_checkpoint,
-    validate_deploy_state_dict,
-)
-from aio.m5_search.twohot_critic import SymlogTwoHotValueHead
 from hflash.core.step import observe, reset, step
 from hflash.plants import prior as PR
 from hflash.work_order import WorkOrderRecipe, compile_work_order
@@ -135,7 +131,6 @@ def test_lazy_hist_ring_bit_exact_64_ticks_across_shapes(
         **mode_kw,
     )
     policy = M5Policy(cfg).eval()
-    value_head = SymlogTwoHotValueHead(d_ch=policy.d_ch).eval()
 
     obs_seq, prior, dt = _make_random_obs_v2_seq(b, t_len, c, m, seed=2000 + c, with_dv=True, with_zone=True)
 
@@ -156,14 +151,6 @@ def test_lazy_hist_ring_bit_exact_64_ticks_across_shapes(
             assert torch.equal(ls_e, ls_l), (
                 f"shape={shape} mode={mode_kw} tick={ti}: log_std max_abs_diff="
                 f"{float((ls_e - ls_l).abs().max()):.3e}"
-            )
-
-            # Bit-exact 0.000000 parity for SymlogTwoHotValueHead value on EVERY tick
-            v_e = value_head.predict_value(value_head.forward_from_state(policy, st_eager, obs_t))
-            v_l = value_head.predict_value(value_head.forward_from_state(policy, st_lazy, obs_t))
-            assert torch.equal(v_e, v_l), (
-                f"shape={shape} mode={mode_kw} tick={ti}: value max_abs_diff="
-                f"{float((v_e - v_l).abs().max()):.3e}"
             )
 
             # Verify staging cadence invariants:
@@ -446,20 +433,19 @@ def test_compile_modules_bf16_tf32_multishape_lazy_and_deploy_export(
         assert len(graph_breaks) == 0, f"Unexpected graph breaks in compile_modules BF16: {graph_breaks}"
         assert frames_total <= 12, f"Unexpected recompilation thrash across 4 shapes: frames={frames_total}"
 
-        # 3. Export via export_deploy_state_dict + validate_deploy_state_dict + export_deploy_actor_checkpoint
+        # 3. Export via export_deploy_state_dict + save_m5_deploy_checkpoint
         #    and load bit-cleanly into a fresh uncompiled AIOM5PublicController!
         clean_sd_1 = export_deploy_state_dict(net_comp)
-        validated_sd = validate_deploy_state_dict(net_comp.state_dict())
         assert all("_orig_mod" not in k for k in clean_sd_1)
-        assert all("_orig_mod" not in k for k in validated_sd)
         assert set(clean_sd_1.keys()) == set(net_eager.state_dict().keys())
 
-        ckpt_comp = export_deploy_actor_checkpoint(net_comp, tmp_path / "compiled_actor.pt")
-        ckpt_ref = export_deploy_actor_checkpoint(net_eager, tmp_path / "eager_actor.pt")
+        ckpt_comp = tmp_path / "compiled_actor.pt"
+        ckpt_ref = tmp_path / "eager_actor.pt"
+        save_m5_deploy_checkpoint(ckpt_comp, net_comp, step_idx=1)
+        save_m5_deploy_checkpoint(ckpt_ref, net_eager, step_idx=1)
 
         raw_ck = torch.load(ckpt_comp, map_location="cpu", weights_only=True)
         assert all("_orig_mod" not in k for k in raw_ck["state_dict"])
-        assert all("_orig_mod" not in k for k in raw_ck["policy_state_dict"])
 
         ctl_from_comp = AIOM5PublicController.from_checkpoint(ckpt_comp, device="cpu", units="physical")
         ctl_from_ref = AIOM5PublicController.from_checkpoint(ckpt_ref, device="cpu", units="physical")
@@ -489,7 +475,8 @@ def test_compile_modules_bf16_tf32_multishape_lazy_and_deploy_export(
         assert all("_orig_mod" not in k for k in sd_whole)
         assert set(sd_whole.keys()) == set(net_eager.state_dict().keys())
 
-        ckpt_whole = export_deploy_actor_checkpoint(whole_comp_pol, tmp_path / "whole_compiled_actor.pt")  # type: ignore[arg-type]
+        ckpt_whole = tmp_path / "whole_compiled_actor.pt"
+        save_m5_deploy_checkpoint(ckpt_whole, whole_comp_pol, step_idx=1)  # type: ignore[arg-type]
         pol_loaded, _meta = load_m5_deploy_checkpoint(ckpt_whole, device="cpu")
         for k, v_ref in net_eager.state_dict().items():
             assert torch.equal(pol_loaded.state_dict()[k], v_ref), f"Weight mismatch on {k}"
@@ -1369,14 +1356,13 @@ def test_m5_policy_48x20_forward_backward_compile_and_export(
     assert len(graph_breaks) == 0, f"Unexpected graph breaks in compiled chunked 48x20: {graph_breaks}"
     assert frames_total <= 12, f"Unexpected recompilation storm across b=4,6,8: frames={frames_total}"
 
-    # 3. export_deploy_state_dict + validate_deploy_state_dict + fresh load parity
+    # 3. export_deploy_state_dict + save_m5_deploy_checkpoint + fresh load parity
     clean_sd = export_deploy_state_dict(pol_comp)
-    val_sd = validate_deploy_state_dict(pol_comp.state_dict())
     assert all("_orig_mod" not in k for k in clean_sd)
-    assert all("_orig_mod" not in k for k in val_sd)
     assert set(clean_sd.keys()) == set(pol_ref.state_dict().keys())
 
-    ckpt_path = export_deploy_actor_checkpoint(pol_comp, tmp_path / f"m5_48x20_{mode_kw['pair_mem_mode']}.pt")
+    ckpt_path = tmp_path / f"m5_48x20_{mode_kw['pair_mem_mode']}.pt"
+    save_m5_deploy_checkpoint(ckpt_path, pol_comp, step_idx=1)
     pol_loaded, _meta = load_m5_deploy_checkpoint(ckpt_path, device="cpu")
     with torch.no_grad():
         mu_l, ls_l, _ = pol_loaded.forward_sequence(obs_seq, prior, dt)

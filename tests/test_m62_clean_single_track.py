@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 
 from aio.m2_net import AIOM2Net
-from aio.m5_search.engine import SearchTicket
+from aio.m6.curriculum_defs import SearchTicket
 from aio.m6 import (
     AIOM6ControlV1Session,
     AIOM6PublicController,

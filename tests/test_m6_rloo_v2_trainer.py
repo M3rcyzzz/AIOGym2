@@ -14,7 +14,7 @@ from torch._dynamo.backends.debugging import aot_eager as _aot_eager_backend
 from torch._dynamo.utils import counters as _dynamo_counters
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.m6.controller import AIOM6PublicController
 from aio.m6.model import M6Config, M6Policy, save_deploy_checkpoint
 from aio.m6.rloo_v2 import (

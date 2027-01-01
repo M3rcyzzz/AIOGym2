@@ -33,7 +33,7 @@ import torch
 
 from aio.m2_net import DEFAULT_LAG_BINS_M2, resolve_lag_bins
 from aio.m4.dev_diag_720 import build_dev_diag_batch
-from aio.m5_search.engine import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
 from aio.m6.controller import AIOM6PublicController
 from aio.m6.edge_pipe_v2 import build_haar_lag_basis
 from aio.m6.model import (

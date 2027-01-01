@@ -43,7 +43,7 @@ import torch.nn.functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from aio.m2_net import AIOM2Net, CF_M2, MF_M2
-from aio.m5_search.engine import _SEARCH_MECH_PLANT_DECK, sample_search_ticket
+from aio.m6.curriculum_defs import _SEARCH_MECH_PLANT_DECK, sample_search_ticket
 from aio.m6.handover_curriculum import sample_continuous_mixed_scale_spec
 from aio.m6.model import (
     CF_M6,
