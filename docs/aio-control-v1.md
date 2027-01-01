@@ -1,7 +1,7 @@
 # `aio.control/v1` — Stable User Interface Specification & Four-Way Semantic Mapping
 
 - **Interface Version**: `aio.control/v1`
-- **Adapter Reference**: `aio/m4/control_v1.py` (`m4-control-v1-adapter/1.0.0`)
+- **Adapter Reference**: `aio/m4/control_v1.py` (`m4-control-v1-adapter/1.4.0`)
 - **Machine-Readable Schema**: [aio-control-v1.schema.json](aio-control-v1.schema.json)
 - **Constitutional Basis**: [docs/aio-constitution.md](aio-constitution.md) §2.3
 
@@ -25,14 +25,14 @@
 | CV priority | `cv.<id>.priority` | `spec[:, :C, 3]` | `cv_priority`, `cv_zone_weight` | `encode(priority)` | `used_by_policy` |
 | CV operating limits | `cv.<id>.limits={low,high}` | Validity / range envelope | Plant trip envelope (external interlocks separate) | Adapter validity & range check | `handled_by_adapter` |
 | DV read-only | `dv.<id>.pv` + event `<id>.pv` | `weight=0`, `prior possible_link=0` | `cv_is_dv == 1`, `cv_value` | Degrades cleanly to `ok=0` if stale/missing | `used_by_policy` |
-| MV kind | `mv.<id>.kind` (`pid_sp` / `direct`) | `hist/snap[:, C:, 9]` (optional for model) | Unified MV (inner lag in plant physics) | Separate `command` address & `applied` base | `handled_by_adapter` |
-| MV write address vs base | `mv.<id>.command` (address) vs `<id>.applied` (base `q`) | `hist/snap[:, C:, 0] = norm(accepted)` | `Obs['mv_pos']` | Legacy numeric `command`/`accepted` maps to `applied` **only** when confirmed effective | `used_by_policy` |
-| MV actual & PID output | `<id>.actual`, optional `<id>.pid_output` | `hist/snap[:, C:, 4..6]` (`gap`, `seen`, `sat`) | Actuator position / sat | `pid_output` strictly separate (never aliased to `applied`) | `used_by_policy` / `telemetry_only` |
-| MV sent & ack | `<id>.sent`, `<id>.ack` (`pending`/`accepted`/`partial`/`rejected`/`unknown`) | `hist/snap[:, C:, 7]` + self-derived `req_eff` | Confirmed step | Never fabricates `sent`; non-accepted blocks blind stacking | `handled_by_adapter` |
-| MV authority | `<id>.mode`, `<id>.write_allowed` | `hist/snap[:, C:, 8]` (masked from loss when 0) | `Obs['mv_mask']` | `write_allowed=false` -> `status="unavailable"` with reason | `handled_by_adapter` |
+| MV kind | `mv.<id>.kind` (`pid_sp` / `direct`) | `hist/snap[:, C:, 9]` (optional for model) | Unified MV; wired roles `direct_actuator` / `built_in_sp` / `outer_pi_sp` / `unknown` (opt-in `wiring_role_id` via `include_wiring_role=True`, masked when `expose_role_to_policy=False`) | Separate `command` address & `applied` base | `handled_by_adapter` |
+| MV write address vs base | `mv.<id>.command` (address) vs `<id>.applied` (base `q`) | `hist/snap[:, C:, 0] = norm(accepted)` | `Obs['mv_pos']` (wired: `mv_write_point_pos`) | Legacy numeric `command`/`accepted` maps to `applied` **only** when confirmed effective | `used_by_policy` |
+| MV actual & PID output | `<id>.actual`, optional `<id>.pid_output` | `hist/snap[:, C:, 4..6]` (`gap`, `seen`, `sat`) | `mv_achieved`, `mv_sat`, `mv_ach_known` (`v3`) | `pid_output` strictly separate (never aliased to `applied`) | `used_by_policy` / `telemetry_only` |
+| MV sent & ack | `<id>.sent`, `<id>.ack` (`pending`/`accepted`/`partial`/`rejected`/`unknown`), optional `in_flight_policy` (`single_in_flight`/`ordered_pipelined`/`unconfirmed`) | `hist/snap[:, C:, 7]` + self-derived `req_eff` | Confirmed step; wired `mv_confirmed`, `mv_issue_eligible`, `mv_pending_count`, `mv_pending_timed_out` | Never fabricates `sent`; non-accepted blocks blind stacking | `handled_by_adapter` |
+| MV authority | `<id>.mode`, `<id>.write_allowed` | `hist/snap[:, C:, 8]` (masked from loss when 0) | `Obs['mv_mask']`; wired `mv_write_auth`, `mv_write_window_open` | `write_allowed=false` -> `status="unavailable"` with reason | `handled_by_adapter` |
 | Directional travel & grid | `limits`, `max_step` (sym or `{down,up}`), `max_rate`, `resolution` | Nominal `step` clamp | `mv_lo`, `mv_hi`, `mv_slew`, `mv_slew_nom` | `elapsed = min(dt_real, period_s)`, directional min, furthest legal grid point in direction | `handled_by_adapter` |
 | Causal clocks | `sampled_at <= available_at <= as_of`, `sequence`, `max_age_s`, `ttl_s` | `hist/snap[:, :, 2] = age_s` | `cv_age * dt`, `cv_known` | Late lab points never backfill past decisions; `valid_until` bounded by earliest expiry | `handled_by_adapter` |
-| Process links | `links[{from, to, direction, connected, delay_s, response, known_at}]` | `prior (C, M, 3)` (causal `known_at <= as_of`) | `cv_mv_link`, `cv_mv_sign` | M.4 uses `direction`/`connected`; `delay_s`/`gain`/`response` declared `ignored_optional` | `used_by_policy` / `ignored_optional` |
+| Process links | `links[{from, to, direction, connected, delay_s, response, known_at}]` (`direction` = effective closed-loop write-point → primary CV sign) | `prior (C, M, 3)` (causal `known_at <= as_of`) | Default: `pairing`, `gain_sign` (`0.0` when uncertified/ambiguous); opt-in (`include_wp_dir_prior=True`): `mv_wp_dir_known`, `mv_wp_dir_provenance` (wired: `mv_write_point_prior_known`) | M.4 uses `direction`/`connected`; `delay_s`/`gain`/`response` declared `ignored_optional` | `used_by_policy` / `ignored_optional` |
 | Commercial pricing / work orders | Not part of `aio.control/v1` | Strictly excluded (Constitution §2.1) | Not present | **Rejected explicitly** with field name | `unsupported_critical` |
 
 ---
@@ -125,5 +125,31 @@ links:
 
 ---
 
-## 5. Changelog & Migration
+## 5. HFlash Observation Disclosure, Delegation & Execution Semantics Alignment
+
+No new fields are added to the `aio.control/v1` site point table (`aio/m4/control_v1.py`, [aio-control-v1.schema.json](aio-control-v1.schema.json)). The HFlash simulator (`hflash/`) aligns its public observation, delegation, and wired execution contracts with `aio.control/v1` as follows:
+
+### 5.1 Write-Point → Primary CV Direction vs. Inner-Loop PID Action
+- Both `aio.control/v1` `links[].direction` and HFlash `Obs['gain_sign']` represent the **effective closed-loop steady-state direction from the actual write-point (`u_j` or `sp_j`) to the primary CV** — strictly distinct from bare-actuator open-loop direction and inner-loop PID direct/reverse acting sign (`sign(kp)`).
+- Coupled multi-inner-loop cascades can invert the effective sign relative to the single-loop sign product; any uncertified, singular/ill-conditioned, non-monotone (gain-reversing), or ambiguous channel remains `unknown` (`0.0`).
+
+### 5.2 Default vs. Opt-In HFlash `Obs` Disclosure Fields
+- **Default (`include_wp_dir_prior=False`, `include_wiring_role=False`, `include_cv_limit_semantics=False`)**: locked `OBS_KEYS` (`v1`, 26 keys), `OBS_KEYS_V2` (`v2`, 28 keys), and `OBS_KEYS_V3` (`v3`, 34 keys) remain unchanged (`gain_sign`, `pairing`, `mv_mask`, etc.); uncertified `outer_pi_sp`, `unknown`, or undisclosed channels publish `gain_sign = 0.0`.
+- **Opt-In (`include_wp_dir_prior=True`; default `True` on `observe_wired` and `evaluate_with_delegation`)**:
+  - `mv_wp_dir_known`: `(B, M)` float (`1.0` / `0.0`), `1.0` iff active, not `unpaired`, write-point prior verified, and `abs(gain_sign) > 0.5`.
+  - `mv_wp_dir_provenance`: `(B, M)` `int64` using `PRIOR_PROV_*` IDs: `0` (`PRIOR_PROV_BARE_ACTUATOR`), `1` (`PRIOR_PROV_PLANT_NATIVE_SP`), `2` (`PRIOR_PROV_OUTER_PI_UNVERIFIED`), `3` (`PRIOR_PROV_OUTER_PI_CERTIFIED`), `4` (`PRIOR_PROV_UNKNOWN`), `5` (`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`). When `expose_role_to_policy=False`, hidden roles are strictly masked to `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5` (known) or `PRIOR_PROV_UNKNOWN=4` (unknown).
+- **Other opt-in flags**: `include_wiring_role=True` adds `wiring_role_id` (masked to `ROLE_UNKNOWN` when `expose_role_to_policy=False` or unwired); `include_cv_limit_semantics=True` adds `cv_lo_is_process_limit` and `cv_hi_is_process_limit`.
+
+### 5.3 Single-Channel Delegation & Honest Hold Semantics (`hflash.bench.delegation`)
+- When delegated with `incumbent=None` (`du = 0`), `outer_pi_sp` / `built_in_sp` hold keeps the setpoint fixed while the existing inner PI / plant-native loop continues regulating, whereas `direct_actuator` (or unwired) hold is strictly termed **"hold write-point (`du = 0`)"** (holding valve/actuator position constant — not an incumbent PID).
+- Canonical whole-plant coverage telemetry (`RolloutResult.delegation_audit`): `takeover_mv_coverage_pct`, `issuable_opportunity_coverage_pct` (denominator: `active & mv_write_auth & mv_issue_eligible`), `takeover_unit_full_pct`, `takeover_unit_partial_pct`, `takeover_unit_zero_pct`, `whole_plant_cost`, plus role-aware breakdown keys (`delegated_hold_wp_mv_pct`, `delegated_inner_reg_hold_mv_pct`, `delegated_direct_hold_wp_mv_pct`, `delegated_role_hidden_hold_wp_mv_pct`).
+
+### 5.4 Opt-In Wired Execution Semantics & Version Stamping (`pipelined_delta_base`)
+- **Default**: `pipelined_delta_base="effective"` (`env_version="hflash-wiring-v1"`; unwired `"hflash-unwired-v1"`), preserving bit-exact legacy pack serialization and digests.
+- **Opt-In**: `pipelined_delta_base="last_sent_when_pending"` anchors delta moves on `last_sent_target` when `in_flight_policy="ordered_pipelined"` and `pending_count > 0`, stamping `env_version="hflash-wiring-v2-pipelined-last-sent"` and hashing both `pipelined_delta_base_id` and `env_version` in `compute_batch_sha256(..., version="auto")`.
+
+---
+
+## 6. Changelog & Migration
 - **v1.0.0 (2026-12-21, Issue #554)**: Initial `aio.control/v1` specification, JSON Schema, four-way mapping table, capability manifest, `ControlV1Session`, and `legacy_m4_action_to_v1_move` compatibility adapter. Preserves existing `release/huggingface/modeling_aio.py` and `aio/m4/handoff.py` entrypoints.
+- **v1.0.1 (Doc Sync)**: Synchronized four-way mapping table (`m4-control-v1-adapter/1.4.0`, actual HFlash `Obs` keys) and aligned documentation for write-point → primary CV direction semantics, opt-in HFlash `Obs` disclosure fields, single-channel delegation hold/coverage semantics, and opt-in `pipelined_delta_base` version stamping (no `aio.control/v1` schema changes).

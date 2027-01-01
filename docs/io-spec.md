@@ -113,10 +113,30 @@ Engineers may optionally provide a lightweight qualitative CV–MV relation tabl
 | Field | Allowed Values | Meaning |
 |---|---|---|
 | `may_couple` | `yes` / `no` | Whether this MV can physically affect this CV |
-| `direction` | `+` / `−` / `unknown` | Qualitative steady-state sign of the effect (increasing MV raises `+` or lowers `−` the CV) |
-| `direction_known` | `yes` / `no` | Whether the sign is known with engineering confidence; if `no`, leave `direction` blank/`unknown` |
+| `direction` | `+` / `−` / `unknown` | Effective closed-loop steady-state sign from the **actual write-point** (`u_j` or `sp_j`) to the primary CV (raising the write-point raises `+` or lowers `−` the CV) |
+| `direction_known` | `yes` / `no` | Whether the effective write-point direction is certified/known with engineering confidence; if `no`, leave `direction` blank/`unknown` |
 
 No numerical gains, time constants, or dead times are entered. Any pair left `unknown` (`direction_known = no`) is inferred online from closed-loop history.
+
+#### Write-Point → Primary CV Direction vs. Inner-Loop PID Action
+
+`direction` (wire field `links[].direction` in `aio.control/v1`, observation field `gain_sign` in HFlash `Obs`) strictly denotes the **effective closed-loop steady-state direction from the actual write-point (`u_j` for a direct actuator or `sp_j` for a setpoint loop) to the primary CV**. It is strictly distinct from both:
+
+- **Bare-actuator open-loop direction**: $\operatorname{sign}(\partial y_{\text{prim}} / \partial u_j)$, which applies only when AIO writes directly to the final control element or to a plant-native setpoint whose write-point sign matches.
+- **Inner-loop PID direct/reverse acting sign (`sign(kp)`)**: the action sense of an inner regulatory PID loop. For example, feed and discharge flow PID loops on a vessel can both be direct-acting inner loops (`sign(kp) = +1`), yet raising the feed setpoint raises vessel level (`+`) while raising the discharge setpoint lowers vessel level (`−`).
+
+When multiple inner regulatory loops are closed simultaneously on a coupled multivariable unit, closed-loop interaction across the inner loops can **invert the effective write-point sign** relative to a single-loop sign product. Any channel that is uncertified, undisclosed, singular/ill-conditioned, non-monotone (gain-reversing), or ambiguous **must remain `unknown`** (`direction_known = no`, `gain_sign = 0.0`) rather than falling back to bare-actuator sign or a single-loop product.
+
+#### Default vs. Opt-In Public Observation Disclosure (HFlash `Obs`)
+
+HFlash strictly separates locked default observation fields from opt-in disclosure fields so existing benchmarks and controllers remain backward-compatible:
+
+| Scope / Opt-In Flag | Default Setting | Public Observation Fields | Semantics & Role-Masking Contract |
+|---|---|---|---|
+| **Locked baseline observation** (`obs_version` `"v1"` / `"v2"` / `"v3"`) | Default (`include_wp_dir_prior=False`, `include_wiring_role=False`, `include_cv_limit_semantics=False`) | `gain_sign`, `pairing`, `mv_mask`, CV/MV values, bounds, slew, and `v2`/`v3` bound-active / achieved-feedback slots | Locked key set unchanged; uncertified, undisclosed, or gain-reversing write points always publish `gain_sign = 0.0` while preserving `pairing` link provenance |
+| **Write-point direction prior disclosure** (`include_wp_dir_prior=True`) | Opt-in on `observe` / runners (`False`); **default `True`** on `observe_wired` and `evaluate_with_delegation` | `mv_wp_dir_known` (`(B, M)` float `1.0` / `0.0`), `mv_wp_dir_provenance` (`(B, M)` int64 `PRIOR_PROV_*`) | `mv_wp_dir_known = 1.0` iff active (`mv_mask > 0.5`), paired, write-point prior verified, and `abs(gain_sign) > 0.5`. `PRIOR_PROV_*` IDs: `0` (`PRIOR_PROV_BARE_ACTUATOR`), `1` (`PRIOR_PROV_PLANT_NATIVE_SP`), `2` (`PRIOR_PROV_OUTER_PI_UNVERIFIED`), `3` (`PRIOR_PROV_OUTER_PI_CERTIFIED`), `4` (`PRIOR_PROV_UNKNOWN`), `5` (`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`). When `expose_role_to_policy=False`, hidden roles are strictly masked to `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5` (when known) or `PRIOR_PROV_UNKNOWN=4` (when unknown) |
+| **Policy-visible wiring role** (`include_wiring_role=True`) | Opt-in (`False`) | `wiring_role_id` (`(B, M)` int64) | Public MV-ordered role ID masked to unknown whenever `expose_role_to_policy=False` or unwired (see [docs/aio-control-v1.md](aio-control-v1.md) for HFlash enum IDs) |
+| **CV hard-limit vs. display-range masks** (`include_cv_limit_semantics=True`) | Opt-in (`False`) | `cv_lo_is_process_limit`, `cv_hi_is_process_limit` (`(B, C)` float `1.0` / `0.0`) | `1.0` iff `cv_lo` / `cv_hi` is an enforced operator process limit rather than a display range |
 
 #### Concrete Plant Example (Chemical Reactor & Separator Unit)
 
@@ -170,6 +190,26 @@ The engineering interface **must refuse to issue a move** (returning `Δu = 0` a
 | **Non-finite or malformed input packet** | `NaN` / `Inf` values, missing required fields, non-monotonic/invalid timestamps, or schema violation | Reject packet cleanly and issue `Δu = 0`; DCS holds last accepted value |
 
 In all refusal or timeout cases, the DCS holds the last accepted command and existing plant SIS/ESD and regulatory loops remain fully active.
+
+#### Single-Channel Delegation, Honest Hold Semantics & Coverage Telemetry
+
+When selected MV channels are delegated away from AIO (for example, channels with `mv_wp_dir_known == 0.0` or explicit per-channel masks via `hflash.bench.delegation`), the physical meaning of a zero-move fallback (`du = 0`, `incumbent=None`) depends strictly on the channel's write-point type and must never be conflated:
+
+| Write-Point Type | Behavior Under Zero-Move Delegation (`du = 0`, `incumbent=None`) | Physical Meaning |
+|---|---|---|
+| **Cascaded PID setpoint / plant-native setpoint (`pid_sp`)** | Holds the remote/native setpoint constant (`du = 0`) | Existing inner PI / plant-native regulatory loop **continues actively regulating** its inner PV at the held setpoint |
+| **Direct valve / actuator (`direct`, or unwired)** | Strictly termed **"hold write-point (`du = 0`)"** | Holds the valve/actuator position constant — **not** an incumbent PID regulating the loop |
+| **Explicit public fallback (`incumbent != None`)** | Executes `incumbent.act(obs)` on delegated channels | Delegated channels are driven by the supplied public fallback controller |
+
+All delegated and non-delegated channels are scored together on the entire plant without cherry-picking taken-over subsets. Canonical telemetry keys emitted by `hflash.bench.delegation` (and `RolloutResult.delegation_audit`):
+
+| Telemetry Key | Definition |
+|---|---|
+| `takeover_mv_coverage_pct` | Percentage of active writable MV-ticks controlled by the primary policy (alias: `assigned_mv_coverage_pct`) |
+| `issuable_opportunity_coverage_pct` | Percentage of actual command-issue opportunities controlled by the primary policy, with strict denominator `active & mv_write_auth & mv_issue_eligible` (excluding closed write-window ticks) |
+| `takeover_unit_full_pct`, `takeover_unit_partial_pct`, `takeover_unit_zero_pct` | Percentage of units with 100%, partial (`0% < cov < 100%`), and 0% writable MV takeover |
+| `whole_plant_cost` | Exact mean official control loss across **all units and all CVs** |
+| `delegated_hold_wp_mv_pct`, `delegated_inner_reg_hold_mv_pct`, `delegated_direct_hold_wp_mv_pct`, `delegated_role_hidden_hold_wp_mv_pct` | Share of active writable MV-ticks delegated overall and split honestly across disclosed inner-regulator SP hold, direct write-point hold, and role-hidden channels |
 
 ---
 
@@ -286,3 +326,14 @@ DCS/SCADA integrations exchange a static unit point table and per-cycle causal s
   }
 }
 ```
+
+#### Opt-In Pipelined Execution Semantics, Version Stamping & Site Protocol Boundary
+
+In HFlash wired execution (`hflash.wiring` / `hflash.work_order`), channels configured with `in_flight_policy="ordered_pipelined"` distinguish two delta-anchoring modes via `pipelined_delta_base`, each stamped with an explicit execution-semantics `env_version`:
+
+| Mode (`pipelined_delta_base`) | Status | `env_version` Stamp | Delta Anchor & Hashing Behavior |
+|---|---|---|---|
+| `"effective"` | **Default** | `"hflash-wiring-v1"` (unwired: `"hflash-unwired-v1"`) | Delta moves anchor on the current effective setpoint/command (`effective_sp` / `drive_cmd`), preserving bit-exact legacy pack serialization and digests |
+| `"last_sent_when_pending"` | **Opt-In** | `"hflash-wiring-v2-pipelined-last-sent"` | When `in_flight_policy="ordered_pipelined"` and `pending_count > 0`, delta moves anchor on `last_sent_target` so pipelined commands chain cleanly onto the in-flight target; `compute_batch_sha256(..., version="auto")` hashes both `pipelined_delta_base_id` and `env_version` |
+
+**Site wire protocol boundary (`aio.control/v1`)**: `aio.control/v1` adds **no new site schema fields** for write-point direction disclosure (`mv_wp_dir_*`) or `pipelined_delta_base`. Plant integrations continue to supply only the existing `aio.control/v1` fields (`links[].direction`, `links[].connected`, and optional adapter-handled `mv.<id>.in_flight_policy` in `{"single_in_flight", "ordered_pipelined", "unconfirmed"}`) defined in [docs/aio-control-v1.md](aio-control-v1.md) and [docs/aio-control-v1.schema.json](aio-control-v1.schema.json).
