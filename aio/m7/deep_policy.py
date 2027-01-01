@@ -1428,16 +1428,93 @@ class M7DeepPolicy(M6Policy):
         w_slot: torch.Tensor,
         *,
         use_compact: bool,
+        grad_ckpt: bool = False,
+        ckpt_time_chunk: int = 64,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """1-shot `mu_head` + weight-tied 2-iteration forward-impact `TwoIterLatentReadout` + dual collapse."""
         is_seq = h_cv_o.ndim == 4
         if is_seq:
             B, T, C = int(h_cv_o.shape[0]), int(h_cv_o.shape[1]), int(h_cv_o.shape[2])
             Ms = int(h_mv_o.shape[2])
-            can_comp = (B >= self._compile_min_b) and (T >= 2) and (C >= 2) and (Ms >= 2)
+            can_comp_spatial = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
+            can_comp = can_comp_spatial and (T >= 2)
         else:
             B, C, Ms = int(h_cv_o.shape[0]), int(h_cv_o.shape[1]), int(h_mv_o.shape[1])
+            can_comp_spatial = False
             can_comp = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
+
+        use_ckpt = is_seq and bool(grad_ckpt) and torch.is_grad_enabled() and (self.latent_readout is not None)
+        if use_ckpt:
+            chunk_t = max(1, int(ckpt_time_chunk))
+            if use_compact:
+                key = "seq_readout_compact"
+                if T <= chunk_t:
+                    fn_c = self._compiled_fns.get(key, self._deep_readout_compact_core) if can_comp else self._deep_readout_compact_core
+                    return torch.utils.checkpoint.checkpoint(
+                        fn_c, h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign, use_reentrant=False
+                    )
+                mu_l: list[torch.Tensor] = []
+                ls_l: list[torch.Tensor] = []
+                ac_l: list[torch.Tensor] = []
+                ap_l: list[torch.Tensor] = []
+                for s0 in range(0, T, chunk_t):
+                    s1 = min(s0 + chunk_t, T)
+                    fn_c = (
+                        self._compiled_fns.get(key, self._deep_readout_compact_core)
+                        if (can_comp_spatial and (s1 - s0) >= 2)
+                        else self._deep_readout_compact_core
+                    )
+                    mu_c, ls_c, ac_c, ap_c = torch.utils.checkpoint.checkpoint(
+                        fn_c,
+                        h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1],
+                        cv_mask[:, s0:s1], mv_mask[:, s0:s1], s_sign[:, s0:s1],
+                        use_reentrant=False,
+                    )
+                    mu_l.append(mu_c)
+                    ls_l.append(ls_c)
+                    ac_l.append(ac_c)
+                    ap_l.append(ap_c)
+                return (
+                    torch.cat(mu_l, dim=1),
+                    torch.cat(ls_l, dim=1),
+                    torch.cat(ac_l, dim=1),
+                    torch.cat(ap_l, dim=1),
+                )
+            key = "seq_readout_dual"
+            if T <= chunk_t:
+                fn_d = self._compiled_fns.get(key, self._deep_readout_dual_core) if can_comp else self._deep_readout_dual_core
+                return torch.utils.checkpoint.checkpoint(
+                    fn_d, h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot, use_reentrant=False
+                )
+            mu_l = []
+            ls_l = []
+            ac_l = []
+            ap_l = []
+            for s0 in range(0, T, chunk_t):
+                s1 = min(s0 + chunk_t, T)
+                fn_d = (
+                    self._compiled_fns.get(key, self._deep_readout_dual_core)
+                    if (can_comp_spatial and (s1 - s0) >= 2)
+                    else self._deep_readout_dual_core
+                )
+                mu_c, ls_c, ac_c, ap_c = torch.utils.checkpoint.checkpoint(
+                    fn_d,
+                    h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1],
+                    cv_mask[:, s0:s1], mv_mask[:, s0:s1], s_sign[:, s0:s1],
+                    dual_mv[:, s0:s1], mm_slot[:, s0:s1], w_slot[:, s0:s1],
+                    use_reentrant=False,
+                )
+                mu_l.append(mu_c)
+                ls_l.append(ls_c)
+                ac_l.append(ac_c)
+                ap_l.append(ap_c)
+            return (
+                torch.cat(mu_l, dim=1),
+                torch.cat(ls_l, dim=1),
+                torch.cat(ac_l, dim=1),
+                torch.cat(ap_l, dim=1),
+            )
+
         if use_compact:
             key = "seq_readout_compact" if is_seq else "step_readout_compact"
             fn_c = self._compiled_fns.get(key, self._deep_readout_compact_core) if can_comp else self._deep_readout_compact_core
@@ -1486,15 +1563,49 @@ class M7DeepPolicy(M6Policy):
         sel_m2c_list: list[torch.Tensor] = []
         ti = 0
 
-        can_comp_mid = (B >= self._compile_min_b) and (T >= 2) and (C >= 2) and (Ms >= 2)
+        can_comp_mid_spatial = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
+        can_comp_mid = can_comp_mid_spatial and (T >= 2)
         for li, blk in enumerate(self.blocks):
             if li == mid_idx and self.mid_edge_refiner is not None:
-                mid_fn = (
-                    self._compiled_fns.get("mid_edge_refiner_seq", self.mid_edge_refiner)
-                    if can_comp_mid
-                    else self.mid_edge_refiner
-                )
-                e_cm = mid_fn(x[:, :, :C], x[:, :, C:], e_cm, cv_mask, mm_slot)
+                if use_ckpt:
+                    chunk_t = 64
+                    if T <= chunk_t:
+                        mid_fn = (
+                            self._compiled_fns.get("mid_edge_refiner_seq", self.mid_edge_refiner)
+                            if can_comp_mid
+                            else self.mid_edge_refiner
+                        )
+                        e_cm = torch.utils.checkpoint.checkpoint(
+                            mid_fn, x[:, :, :C], x[:, :, C:], e_cm, cv_mask, mm_slot, use_reentrant=False
+                        )
+                    else:
+                        e_cm_chunks: list[torch.Tensor] = []
+                        for s0 in range(0, T, chunk_t):
+                            s1 = min(s0 + chunk_t, T)
+                            mid_fn = (
+                                self._compiled_fns.get("mid_edge_refiner_seq", self.mid_edge_refiner)
+                                if (can_comp_mid_spatial and (s1 - s0) >= 2)
+                                else self.mid_edge_refiner
+                            )
+                            e_cm_chunks.append(
+                                torch.utils.checkpoint.checkpoint(
+                                    mid_fn,
+                                    x[:, s0:s1, :C],
+                                    x[:, s0:s1, C:],
+                                    e_cm[:, s0:s1],
+                                    cv_mask[:, s0:s1],
+                                    mm_slot[:, s0:s1],
+                                    use_reentrant=False,
+                                )
+                            )
+                        e_cm = torch.cat(e_cm_chunks, dim=1)
+                else:
+                    mid_fn = (
+                        self._compiled_fns.get("mid_edge_refiner_seq", self.mid_edge_refiner)
+                        if can_comp_mid
+                        else self.mid_edge_refiner
+                    )
+                    e_cm = mid_fn(x[:, :, :C], x[:, :, C:], e_cm, cv_mask, mm_slot)
                 e_f = e_cm.contiguous().reshape(B * T, C, Ms, self.cfg.d_edge)
 
             has_t = blk.temp_attn is not None
@@ -1771,6 +1882,7 @@ class M7DeepPolicy(M6Policy):
                 h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:],
                 mv_slot, prior_slot, cv_mask, mm_slot, w_slot,
                 edge_st_in, confirm_mask=confirm_mask, excitation_u=excitation_u, return_sel_logits=True,
+                grad_ckpt=bool(grad_ckpt),
             )
             (
                 h_cv_o, h_mv_o, e_cm_ref, t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n, t_max_n,
@@ -1784,6 +1896,7 @@ class M7DeepPolicy(M6Policy):
                 h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:],
                 mv_slot, prior_slot, cv_mask, mm_slot, w_slot,
                 edge_st_in, confirm_mask=confirm_mask, excitation_u=excitation_u,
+                grad_ckpt=bool(grad_ckpt),
             )
             (
                 h_cv_o, h_mv_o, e_cm_ref, t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n, t_max_n,
@@ -1796,6 +1909,7 @@ class M7DeepPolicy(M6Policy):
         mu_p, ls_p, a_can, a_pub = self._deep_readout(
             h_cv_o, h_mv_o, e_cm_ref, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot,
             use_compact=use_compact,
+            grad_ckpt=bool(grad_ckpt) and self.training,
         )
         st_n = M7DeepState(
             gru_h=h_n.reshape(B, N, self.cfg.d_ch).detach(),
