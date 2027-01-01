@@ -764,6 +764,8 @@ _OPT_MV_1D_KEYS: tuple[str, ...] = (
     "mv_write_point_prev_achieved",
     "mv_write_point_sp_readback",
     "mv_write_point_prior_known",
+    "mv_wp_dir_known",
+    "mv_wp_dir_provenance",
     "wiring_role_id",
 )
 
@@ -853,14 +855,55 @@ def apply_permutation(
     return out  # type: ignore[return-value]
 
 
+_PRIOR_PROV_UNKNOWN_ID: int = 4
+
+
 def apply_unpaired(obs: Obs) -> Obs:
-    """Return a new Obs with `pairing`, `gain_sign`, and optional `pair_sign` masked to zero."""
+    """Return a new Obs with `pairing`, `gain_sign`, and optional `pair_sign` / direction disclosure masked."""
     out: dict[str, Any] = dict(obs)
     out["pairing"] = _zeros_like(out["pairing"])
     out["gain_sign"] = _zeros_like(out["gain_sign"])
     if "pair_sign" in out and out["pair_sign"] is not None:
         out["pair_sign"] = _zeros_like(out["pair_sign"])
+    if "mv_wp_dir_known" in out and out["mv_wp_dir_known"] is not None:
+        out["mv_wp_dir_known"] = _zeros_like(out["mv_wp_dir_known"])
+    if "mv_write_point_prior_known" in out and out["mv_write_point_prior_known"] is not None:
+        out["mv_write_point_prior_known"] = _zeros_like(out["mv_write_point_prior_known"])
+    if "mv_wp_dir_provenance" in out and out["mv_wp_dir_provenance"] is not None:
+        prov = out["mv_wp_dir_provenance"]
+        out["mv_wp_dir_provenance"] = (
+            prov.new_full(prov.shape, _PRIOR_PROV_UNKNOWN_ID)
+            if _is_torch(prov)
+            else np.full_like(prov, _PRIOR_PROV_UNKNOWN_ID)
+        )
     return out  # type: ignore[return-value]
+
+
+def resolve_obs_wp_dir_known(obs: Mapping[str, Any]) -> ArrayLike:
+    """Resolve canonical `(..., nmv)` float `mv_wp_dir_known` (`1.0` known verified direction, `0.0` unknown).
+
+    Works transparently on both NumPy arrays and PyTorch tensors, and seamlessly unifies:
+      - observations produced with `include_wp_dir_prior=True` (`obs["mv_wp_dir_known"]`),
+      - wired legacy observations (`obs["mv_write_point_prior_known"]` intersected with non-zero `gain_sign`),
+      - unwired observations (`(abs(obs["gain_sign"]) > 0.5) & (obs["mv_mask"] > 0.5)`).
+    Always strictly consistent with `obs["gain_sign"]` and `obs["mv_mask"]` (0.0 whenever inactive,
+    unpaired, gain-reversing, or uncertified).
+    """
+    mv_mask = obs["mv_mask"]
+    gain_sign = obs["gain_sign"]
+    is_t = _is_torch(gain_sign) or _is_torch(mv_mask)
+    mvm_b = mv_mask > 0.5
+    if "mv_wp_dir_known" in obs and obs["mv_wp_dir_known"] is not None:
+        known_raw = obs["mv_wp_dir_known"] > 0.5
+        known_b = known_raw & mvm_b
+    else:
+        gs_abs = gain_sign.abs() if is_t else np.abs(gain_sign)
+        known_b = (gs_abs > 0.5) & mvm_b
+        if "mv_write_point_prior_known" in obs and obs["mv_write_point_prior_known"] is not None:
+            known_b = known_b & (obs["mv_write_point_prior_known"] > 0.5)
+    if is_t:
+        return known_b.to(dtype=gain_sign.dtype)
+    return np.asarray(known_b, dtype=np.asarray(gain_sign).dtype)
 
 
 _SM_M64: int = 1 << 64
@@ -990,6 +1033,8 @@ def build_obs(
     mv_ach_known: Optional[ArrayLike] = None,
     mv_prev_ach_known: Optional[ArrayLike] = None,
     mv_lim_conflict: Optional[ArrayLike] = None,
+    mv_wp_dir_known: Optional[ArrayLike] = None,
+    mv_wp_dir_provenance: Optional[ArrayLike] = None,
     cv_frame_id: Optional[ArrayLike] = None,
     mv_frame_id: Optional[ArrayLike] = None,
     stamp_frame_ids: bool = False,
@@ -1153,6 +1198,11 @@ def build_obs(
             obs["mv_prev_ach_known"] = (mv_prev_ach_known > 0.5).to(dt_u) * mv_mask
         if mv_lim_conflict is not None:
             obs["mv_lim_conflict"] = (mv_lim_conflict > 0.5).to(dt_u) * mv_mask
+        if mv_wp_dir_known is not None:
+            obs["mv_wp_dir_known"] = ((mv_wp_dir_known > 0.5) & (mv_mask > 0.5)).to(dt_u)
+        if mv_wp_dir_provenance is not None:
+            prov_t = mv_wp_dir_provenance.to(device=u.device, dtype=t.long)
+            obs["mv_wp_dir_provenance"] = t.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
 
         if cv_frame_id is not None:
             obs["cv_frame_id"] = cv_frame_id.to(dtype=t.long)
@@ -1232,6 +1282,10 @@ def build_obs(
             mv_prev_ach_known = _np_float(mv_prev_ach_known, f_mv)
         if mv_lim_conflict is not None:
             mv_lim_conflict = _np_float(mv_lim_conflict, f_mv)
+        if mv_wp_dir_known is not None:
+            mv_wp_dir_known = _np_float(mv_wp_dir_known, f_mv)
+        if mv_wp_dir_provenance is not None:
+            mv_wp_dir_provenance = np.asarray(mv_wp_dir_provenance, dtype=np.int64)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)
@@ -1350,6 +1404,20 @@ def build_obs(
         obs["mv_prev_ach_known"] = _where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask
     if mv_lim_conflict is not None:
         obs["mv_lim_conflict"] = _where(mv_lim_conflict > 0.5, one_mv, zero_mv) * mv_mask
+    if mv_wp_dir_known is not None:
+        obs["mv_wp_dir_known"] = _where((mv_wp_dir_known > 0.5) & (mv_mask > 0.5), one_mv, zero_mv)
+    if mv_wp_dir_provenance is not None:
+        if _is_torch(u):
+            t_mod = _torch()
+            prov_t = (
+                mv_wp_dir_provenance.to(device=u.device, dtype=t_mod.long)
+                if _is_torch(mv_wp_dir_provenance)
+                else t_mod.as_tensor(mv_wp_dir_provenance, device=u.device, dtype=t_mod.long)
+            )
+            obs["mv_wp_dir_provenance"] = t_mod.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
+        else:
+            prov_np = np.asarray(mv_wp_dir_provenance, dtype=np.int64)
+            obs["mv_wp_dir_provenance"] = np.where(mv_mask > 0.5, prov_np, _PRIOR_PROV_UNKNOWN_ID).astype(np.int64)
 
     if cv_frame_id is not None:
         obs["cv_frame_id"] = (

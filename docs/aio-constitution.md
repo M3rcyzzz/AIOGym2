@@ -30,6 +30,7 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
    - **AIO 模型发布包对使用者承诺稳定的工程接口**：在声明支持的能力范围内，同一接口主版本允许用同一份现场点表、截至决策时已知的历史和可选过程资料替换模型。训练场、回放、Bench 与发布包对信号身份、物理量、时间、目标、动作增量、控制权和执行结果采用同一含义。不得要求现场为某一代网络手工构造特征、张量或内部状态。
    - **模型保有架构自由**：对外字段不规定网络的输入列、维度、注意力结构、动作头或训练方法。每代模型可以合并、变换、派生或不使用某些字段。PID 设定值和直控给定可以共同编码为一种 MV，完全可以没有角色嵌入。工程包仍须辨明写入对象、单位、生效基准、实测反馈、限幅、时间和权限。任何关键目标或约束不能被静默忽略。
    - **按交付给使用者的完整模型包验收**：只准使用因果可见信息，直接控制决策由神经策略产生。接入和输出适配可以换算单位、对齐事件、检查权限、限制动作可达范围和量化，不能另藏一套控制律。违反接口或回放一致性、缺少能力声明、决策在训练中依赖现场不存在的真值时，不得以该规格发布。
+   - **工程 IO 极度谨慎变更与 README 同步铁律（Extreme Caution on Engineering IO Changes & Mandatory README/Spec Sync Law）**：模型的工程输入/输出接口（`aio.control/v1`、`docs/io-spec*.md` 及现场接入契约）任何变动都必须极度谨慎，充分论证必要性、向后兼容性与物理语义边界（例如严格区分实际写点→主 CV 方向与内环 PID 正反作用）；**每次工程 IO 接口、约束语义或披露字段变动合入时，必须在同一波次同步、及时更新 `README.md`、`README.zh-CN.md` 以及对应的 `docs/io-spec*.md` / `docs/aio-control-v1.md`**，严格区分默认字段与可选（opt-in）新字段，严禁代码接口已变而 README 或规范文档滞后、失实。
    - Interface major version (`aio.control/v1`), model version (`AIO M.<ver>.<params>.<feature>`), and site point-table `revision` are versioned independently; additive optional fields never break existing callers; incompatible changes to physical semantics, requirements, or defaults require bumping the interface major version.
 4. **Zero Cheating & Strict Isolation**:
    - Model selection uses strictly held-out `Pure-DEV v2` / `dev-val` (`--select-by dev`); never tune or select checkpoints on the frozen `AIOGym Bench v1` 8-track archive or official `AIOGym Bench v2` 11-track release suites.

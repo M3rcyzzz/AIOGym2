@@ -37,10 +37,14 @@ from hflash.wiring import (
     AUTH_EV_REVOKE,
     DIMENSIONLESS_UNIT,
     IN_FLIGHT_POLICY_TO_ID,
+    PIPELINED_DELTA_BASE_EFFECTIVE,
+    PIPELINED_DELTA_BASE_NAMES,
+    PIPELINED_DELTA_BASE_TO_ID,
     READBACK_MODE_DELAYED,
     READBACK_MODE_NAMES,
     READBACK_MODE_TO_ID,
     ROLE_NAMES,
+    WP_CERTIFICATION_MODES,
     ZERO_DELTA_TO_ID,
     AuthScheduleSpec,
     ChannelWiringSpec,
@@ -48,14 +52,18 @@ from hflash.wiring import (
     DeviceCapability,
     InFlightPolicy,
     InnerLoopImpl,
+    PipelinedDeltaBase,
     PortCapability,
     ReadbackMode,
     ReadbackSpec,
     WiringRole,
+    WritePointCertificationMode,
     ZeroDeltaPolicy,
+    certify_channel_write_point_prior,
     compile_wiring_recipe,
     init_wiring_state,
     inspect_plant_port_capabilities,
+    wiring_env_version,
 )
 
 WORK_ORDER_SCHEMA: str = "hflash-work-order/1.0"
@@ -267,6 +275,9 @@ class WorkOrderRecipe:
     readback_mode_weights: Optional[tuple[float, ...]] = None
     readback_delay_ticks_choices: tuple[int, ...] = (1, 2, 3)
     readback_stale_period_ticks: int = 0
+    wp_prior_certification: WritePointCertificationMode = "uncertified"
+    wp_prior_certified_prob: float = 0.5
+    pipelined_delta_base: PipelinedDeltaBase = "effective"
 
     def __post_init__(self) -> None:
         if not str(self.partition_family).strip():
@@ -328,9 +339,25 @@ class WorkOrderRecipe:
             )
         if int(self.readback_stale_period_ticks) < 0:
             raise ValueError(f"readback_stale_period_ticks must be >= 0, got {self.readback_stale_period_ticks}")
+        if self.wp_prior_certification not in WP_CERTIFICATION_MODES:
+            raise ValueError(
+                f"Invalid wp_prior_certification={self.wp_prior_certification!r}; "
+                f"expected one of {WP_CERTIFICATION_MODES}"
+            )
+        if not math.isfinite(float(self.wp_prior_certified_prob)) or not (
+            0.0 <= float(self.wp_prior_certified_prob) <= 1.0
+        ):
+            raise ValueError(
+                f"wp_prior_certified_prob must be in [0, 1], got {self.wp_prior_certified_prob!r}"
+            )
+        if self.pipelined_delta_base not in PIPELINED_DELTA_BASE_TO_ID:
+            raise ValueError(
+                f"Invalid pipelined_delta_base={self.pipelined_delta_base!r}; "
+                f"expected one of {PIPELINED_DELTA_BASE_NAMES}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "partition_family": str(self.partition_family),
             "partition_topology": str(self.partition_topology),
             "split": str(self.split),
@@ -363,6 +390,14 @@ class WorkOrderRecipe:
             "readback_delay_ticks_choices": [int(d) for d in self.readback_delay_ticks_choices],
             "readback_stale_period_ticks": int(self.readback_stale_period_ticks),
         }
+        # Only stamp non-default opt-in protocol fields so legacy WorkOrderRecipe IDs stay 100% bit-exact!
+        if self.wp_prior_certification != "uncertified":
+            out["wp_prior_certification"] = str(self.wp_prior_certification)
+            if self.wp_prior_certification == "certified_partial":
+                out["wp_prior_certified_prob"] = float(self.wp_prior_certified_prob)
+        if self.pipelined_delta_base != "effective":
+            out["pipelined_delta_base"] = str(self.pipelined_delta_base)
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "WorkOrderRecipe":
@@ -402,6 +437,9 @@ class WorkOrderRecipe:
             readback_mode_weights=None if rbw_raw is None else tuple(float(w) for w in rbw_raw),
             readback_delay_ticks_choices=tuple(int(x) for x in d.get("readback_delay_ticks_choices", (1, 2, 3))),
             readback_stale_period_ticks=int(d.get("readback_stale_period_ticks", 0)),
+            wp_prior_certification=str(d.get("wp_prior_certification", "uncertified")),  # type: ignore[arg-type]
+            wp_prior_certified_prob=float(d.get("wp_prior_certified_prob", 0.5)),
+            pipelined_delta_base=str(d.get("pipelined_delta_base", "effective")),  # type: ignore[arg-type]
         )
 
 
@@ -806,6 +844,7 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=mv_off,
                 write_scale=mv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
+                pipelined_delta_base=recipe.pipelined_delta_base,
             )
         else:
             direct_specs[j] = ChannelWiringSpec(
@@ -820,6 +859,7 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=mv_off,
                 write_scale=mv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
+                pipelined_delta_base=recipe.pipelined_delta_base,
             )
 
         if j in wrap_eligible:
@@ -853,6 +893,7 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=pv_off,
                 write_scale=pv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
+                pipelined_delta_base=recipe.pipelined_delta_base,
             )
 
     def _build_mode_patterns(mode: str) -> list[tuple[str, tuple[ChannelWiringSpec, ...]]]:
@@ -1264,6 +1305,8 @@ def _digest_unit_fact_field(field_name: str, u: int, ctx: Mapping[str, Any]) -> 
                 "write_scale",
             ):
                 _update_hash_tensor(h, f"w.{wn}", getattr(w, wn)[u])
+            if bool((w.pipelined_delta_base_id[u] != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()):
+                _update_hash_tensor(h, "w.pipelined_delta_base_id", w.pipelined_delta_base_id[u])
         return h.digest()
 
     if field_name == "controller_port_interface":
@@ -1457,6 +1500,8 @@ def _compute_schedule_fingerprint(
             "initial_local_manual",
         ):
             _update_hash_tensor(h, f"wiring.{wn}", getattr(w, wn))
+        if bool((w.pipelined_delta_base_id != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()):
+            _update_hash_tensor(h, "wiring.pipelined_delta_base_id", w.pipelined_delta_base_id)
         if w.auth_schedule is not None:
             for an in ("active", "kind", "k0", "dur"):
                 _update_hash_tensor(h, f"auth_schedule.{an}", getattr(w.auth_schedule, an))
@@ -1546,6 +1591,11 @@ class HflashWorkOrder:
     @property
     def n_units(self) -> int:
         return int(self.batch.n)
+
+    @property
+    def env_version(self) -> str:
+        """Canonical execution-semantics version tag for this work order's batch."""
+        return wiring_env_version(self.batch)
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "HflashWorkOrder":
         """Slice a subset of units preserving every pre-bucketing locked seed, weight, and initial state."""
@@ -2357,6 +2407,7 @@ def compile_work_order(
     unit_wiring_ids: list[str] = []
     mid_kp = 0.5 * (float(recipe.kp_gain_frac_range[0]) + float(recipe.kp_gain_frac_range[1]))
     mid_ti = 0.5 * (float(recipe.ti_mult_range[0]) + float(recipe.ti_mult_range[1]))
+    P0_cert = b_work.params(b_work.seg_at(0), 0) if recipe.wp_prior_certification != "uncertified" else None
 
     for u in range(n):
         templates_u = enumerate_valid_wiring_templates_for_unit(
@@ -2396,18 +2447,40 @@ def compile_work_order(
                 kp_j = float(ch.kp) * (kp_frac / max(mid_kp, 1e-9))
                 ti_j = max(1.0, float(ch.ti) * (ti_m / max(mid_ti, 1e-9)))
 
-            mat_channels.append(
-                replace(
-                    ch,
-                    period_ticks=per_t,
-                    delay_ticks=del_t,
-                    in_flight_policy=ifp_v,
-                    zero_delta_policy=recipe.zero_delta_policy,
-                    kp=kp_j,
-                    ti=ti_j,
-                    expose_role_to_policy=recipe.expose_role_to_policy,
-                )
+            ch_mat = replace(
+                ch,
+                period_ticks=per_t,
+                delay_ticks=del_t,
+                in_flight_policy=ifp_v,
+                zero_delta_policy=recipe.zero_delta_policy,
+                pipelined_delta_base=recipe.pipelined_delta_base,
+                kp=kp_j,
+                ti=ti_j,
+                expose_role_to_policy=recipe.expose_role_to_policy,
             )
+            mat_channels.append(ch_mat)
+        if recipe.wp_prior_certification != "uncertified":
+            full_u_chs = tuple(mat_channels)
+            cert_channels: list[ChannelWiringSpec] = []
+            for j, ch_mat in enumerate(full_u_chs):
+                if ch_mat.role == "outer_pi_sp":
+                    if recipe.wp_prior_certification == "certified_all":
+                        should_cert = True
+                    else:
+                        h_cert = _mix_u64(int(seed), dev_keys[u], j, "wp_prior_cert_v1")
+                        should_cert = _u64_to_unit_float(h_cert) < float(recipe.wp_prior_certified_prob)
+                    if should_cert:
+                        ch_mat, _ = certify_channel_write_point_prior(
+                            b_work,
+                            u,
+                            j,
+                            ch_mat,
+                            disclose=True,
+                            P0=P0_cert,
+                            unit_channels=full_u_chs,
+                        )
+                cert_channels.append(ch_mat)
+            mat_channels = cert_channels
         per_unit_specs.append(tuple(mat_channels))
 
     auth_sched: Optional[AuthScheduleSpec] = None
@@ -2481,6 +2554,9 @@ def clone_paired_work_order(
     period_ticks: Optional[int] = None,
     delay_ticks: Optional[int] = None,
     in_flight_policy: Optional[InFlightPolicy] = None,
+    pipelined_delta_base: Optional[PipelinedDeltaBase] = None,
+    wp_prior_certification: Optional[WritePointCertificationMode] = None,
+    wp_prior_certified_prob: Optional[float] = None,
     ti_mult: Optional[float] = None,
     kp_scale: Optional[float] = None,
     auth_schedule: Optional[AuthScheduleSpec] = None,
@@ -2502,6 +2578,17 @@ def clone_paired_work_order(
     if src_w is None:
         raise ValueError("clone_paired_work_order requires source work_order.batch.wiring_spec")
 
+    eff_cert_mode = (
+        wp_prior_certification if wp_prior_certification is not None else work_order.recipe.wp_prior_certification
+    )
+    eff_cert_prob = (
+        float(wp_prior_certified_prob)
+        if wp_prior_certified_prob is not None
+        else float(work_order.recipe.wp_prior_certified_prob)
+    )
+    eff_pdb = (
+        pipelined_delta_base if pipelined_delta_base is not None else work_order.recipe.pipelined_delta_base
+    )
     paired_recipe = replace(
         work_order.recipe,
         paired_diagnostic=True,
@@ -2509,11 +2596,48 @@ def clone_paired_work_order(
         wiring_mode_weights=None if wiring_mode is not None else work_order.recipe.wiring_mode_weights,
         readback_modes=(readback_mode,) if readback_mode is not None else work_order.recipe.readback_modes,
         readback_mode_weights=None if readback_mode is not None else work_order.recipe.readback_mode_weights,
+        wp_prior_certification=eff_cert_mode,
+        wp_prior_certified_prob=eff_cert_prob,
+        pipelined_delta_base=eff_pdb,
     )
 
     n = src_batch.n
     per_unit_specs: list[tuple[ChannelWiringSpec, ...]] = []
     new_wiring_ids: list[str] = []
+
+    P0_paired = (
+        src_batch.params(src_batch.seg_at(0), 0)
+        if (channels is None and (wp_prior_certification is not None or eff_cert_mode != "uncertified"))
+        else None
+    )
+
+    def _apply_paired_cert_unit(u_i: int, u_chs: Sequence[ChannelWiringSpec]) -> tuple[ChannelWiringSpec, ...]:
+        if wp_prior_certification is None and wiring_mode is None:
+            return tuple(u_chs)
+        full_u = tuple(u_chs)
+        out_u: list[ChannelWiringSpec] = []
+        for j_i, ch_in in enumerate(full_u):
+            if ch_in.role != "outer_pi_sp":
+                out_u.append(ch_in)
+                continue
+            if eff_cert_mode == "uncertified":
+                out_u.append(replace(ch_in, prior_direction_certified=False, certified_gain_sign=None))
+                continue
+            if eff_cert_mode == "certified_all":
+                ch_c, _ = certify_channel_write_point_prior(
+                    src_batch, u_i, j_i, ch_in, disclose=True, P0=P0_paired, unit_channels=full_u
+                )
+                out_u.append(ch_c)
+                continue
+            h_c = _mix_u64(int(work_order.seed), work_order.unit_ids[u_i], j_i, "wp_prior_cert_v1")
+            if _u64_to_unit_float(h_c) < eff_cert_prob:
+                ch_c, _ = certify_channel_write_point_prior(
+                    src_batch, u_i, j_i, ch_in, disclose=True, P0=P0_paired, unit_channels=full_u
+                )
+                out_u.append(ch_c)
+            else:
+                out_u.append(replace(ch_in, prior_direction_certified=False, certified_gain_sign=None))
+        return tuple(out_u)
 
     if channels is not None:
         is_1d = len(channels) > 0 and isinstance(channels[0], ChannelWiringSpec)
@@ -2538,32 +2662,36 @@ def clone_paired_work_order(
             updated: list[ChannelWiringSpec] = []
             for j, ch in enumerate(tpl.channels):
                 src_ch = src_w.channel_specs[u][j]
-                updated.append(
-                    replace(
-                        ch,
-                        period_ticks=int(period_ticks) if period_ticks is not None else int(src_ch.period_ticks),
-                        delay_ticks=int(delay_ticks) if delay_ticks is not None else int(src_ch.delay_ticks),
-                        in_flight_policy=in_flight_policy if in_flight_policy is not None else src_ch.in_flight_policy,
-                        ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
-                        kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
-                    )
+                ch_u = replace(
+                    ch,
+                    period_ticks=int(period_ticks) if period_ticks is not None else int(src_ch.period_ticks),
+                    delay_ticks=int(delay_ticks) if delay_ticks is not None else int(src_ch.delay_ticks),
+                    in_flight_policy=in_flight_policy if in_flight_policy is not None else src_ch.in_flight_policy,
+                    pipelined_delta_base=(
+                        pipelined_delta_base if pipelined_delta_base is not None else src_ch.pipelined_delta_base
+                    ),
+                    ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
+                    kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
                 )
-            per_unit_specs.append(tuple(updated))
+                updated.append(ch_u)
+            per_unit_specs.append(_apply_paired_cert_unit(u, updated))
     else:
         for u in range(n):
             updated = []
-            for ch in src_w.channel_specs[u]:
-                updated.append(
-                    replace(
-                        ch,
-                        period_ticks=int(period_ticks) if period_ticks is not None else int(ch.period_ticks),
-                        delay_ticks=int(delay_ticks) if delay_ticks is not None else int(ch.delay_ticks),
-                        in_flight_policy=in_flight_policy if in_flight_policy is not None else ch.in_flight_policy,
-                        ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
-                        kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
-                    )
+            for j, ch in enumerate(src_w.channel_specs[u]):
+                ch_u = replace(
+                    ch,
+                    period_ticks=int(period_ticks) if period_ticks is not None else int(ch.period_ticks),
+                    delay_ticks=int(delay_ticks) if delay_ticks is not None else int(ch.delay_ticks),
+                    in_flight_policy=in_flight_policy if in_flight_policy is not None else ch.in_flight_policy,
+                    pipelined_delta_base=(
+                        pipelined_delta_base if pipelined_delta_base is not None else ch.pipelined_delta_base
+                    ),
+                    ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
+                    kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
                 )
-            per_unit_specs.append(tuple(updated))
+                updated.append(ch_u)
+            per_unit_specs.append(_apply_paired_cert_unit(u, updated))
             new_wiring_ids.append(f"{work_order.unit_wiring_ids[u]}:paired")
 
     eff_sched: Optional[AuthScheduleSpec]
