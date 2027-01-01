@@ -38,11 +38,6 @@ from aio.m5_search.engine import (
     SearchTicket,
     sample_search_ticket,
 )
-from aio.m5_search.flywheel_eval import (
-    compute_flywheel_verdict,
-    eval_search_augmented,
-    eval_student_pure_neural,
-)
 from aio.m5_search.fork_search import (
     ForkSearchResult,
     SearchConfig,
@@ -61,13 +56,6 @@ from aio.m5_search.replay_reanalyze import (
     SearchReplayItem,
     forward_items_chunk_with_prefix_grad,
     forward_items_paired_persist_revise,
-)
-from aio.m5_search.stage1_dagger import (
-    M5Stage1DaggerTrainer,
-    Stage1DaggerConfig,
-    Stage1ReplayRing,
-    Stage1Trajectory,
-    train_m5_v5_stage1,
 )
 from aio.m5_search.teacher_bank import (
     CausalTeacherBank,
@@ -108,7 +96,6 @@ __all__ = [
     "FrozenOmniPlanTeacher",
     "M5SearchDistillEngine",
     "M5SearchTrainWrapper",
-    "M5Stage1DaggerTrainer",
     "OMNIPLAN_HF_REPO_ID",
     "OMNIPLAN_HF_REVISION",
     "OracleM2TeacherAdapter",
@@ -123,9 +110,6 @@ __all__ = [
     "SearchReplayItem",
     "SearchTicket",
     "SegmentRootBudget",
-    "Stage1DaggerConfig",
-    "Stage1ReplayRing",
-    "Stage1Trajectory",
     "StaticMPCTeacherAdapter",
     "SymlogTwoHotValueHead",
     "TeacherAssignment",
@@ -135,11 +119,8 @@ __all__ = [
     "compute_art3_identifiable_mask",
     "compute_belief_averaged_gradient",
     "compute_causal_delay_horizon",
-    "compute_flywheel_verdict",
     "compute_obs_clean_mask",
     "default_m5_ring_slots",
-    "eval_search_augmented",
-    "eval_student_pure_neural",
     "export_deploy_actor_checkpoint",
     "forward_items_chunk_with_prefix_grad",
     "forward_items_paired_persist_revise",
@@ -157,6 +138,5 @@ __all__ = [
     "splitmix64_float",
     "symexp",
     "symlog",
-    "train_m5_v5_stage1",
     "twohot_encode",
 ]

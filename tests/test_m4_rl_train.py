@@ -1738,12 +1738,6 @@ def test_v45_control_pure_profile_and_env_prefetcher(tmp_path: Path) -> None:
     b_light, _ = effective_batch_micro(a_g4, {"family": "hflash_mech", "plant_name": "qtank", "c": 4, "m": 2})
     assert b_light == 128
 
-    # Clean layered benchmark facade sanity
-    import aio.m4.issue_probes as ip
-    import aio.m4.release_bench as rb
-
-    assert len(rb.CORE_RELEASE_GATES) >= 7 and len(ip.ISSUE_PROBE_REGISTRY) >= 9
-
     out_dir = tmp_path / "prefetch_v45_control"
     res = train(
         parse_args(

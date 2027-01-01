@@ -62,7 +62,6 @@ from hflash.core.step import step as hflash_step
 from hflash.plants import prior as PR
 from hflash.work_order import WorkOrderRecipe, compile_work_order
 from monitoring.train_status import DEV_LOG_RE, _REMOTE_CURVE_HELPERS
-from scripts.train_m5 import args_to_train_config, build_arg_parser
 
 
 def _make_const_action_policy(const_action: float, *, seed: int = 11) -> M5Policy:
@@ -649,31 +648,12 @@ def test_hold_inward_joint_zero_hardcoded_pullback_bias_outward_vs_rail_stuck() 
 # ==============================================================================
 def test_online_cf_hold_inward_hook_off_by_default_and_enabled_smoke(tmp_path: Path) -> None:
     """Verify default OFF leaves pure-RL untouched, and enabled hook runs cleanly end-to-end."""
-    # 1. CLI default verification
-    default_cfg = args_to_train_config(build_arg_parser().parse_args([]))
+    # 1. Config default verification
+    default_cfg = M5TrainConfig()
     assert default_cfg.cf_hold_inward_weight == 0.0
     assert default_cfg.cf_hold_inward_every == 0
     assert default_cfg.small_gain_init is True
     assert default_cfg.small_gain_init_scale == pytest.approx(0.02)
-
-    custom_cfg = args_to_train_config(
-        build_arg_parser().parse_args(
-            [
-                "--small-gain-init-scale", "0.005",
-                "--cf-hold-inward-weight", "0.05",
-                "--cf-hold-inward-every", "2",
-                "--cf-hold-inward-horizon-s", "32.0",
-                "--cf-hold-inward-delta", "0.25",
-                "--cf-hold-inward-units", "4",
-            ]
-        )
-    )
-    assert custom_cfg.small_gain_init_scale == pytest.approx(0.005)
-    assert custom_cfg.cf_hold_inward_weight == pytest.approx(0.05)
-    assert custom_cfg.cf_hold_inward_every == 2
-    assert custom_cfg.cf_hold_inward_horizon_s == pytest.approx(32.0)
-    assert custom_cfg.cf_hold_inward_delta == pytest.approx(0.25)
-    assert custom_cfg.cf_hold_inward_units == 4
 
     # 2. Default OFF (cf_hold_inward_weight=0.0, cf_hold_inward_every=0) emits zero cf_* metrics
     base_kw = dict(

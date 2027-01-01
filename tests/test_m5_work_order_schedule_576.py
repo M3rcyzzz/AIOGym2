@@ -594,16 +594,10 @@ def test_prior_known_aux_supervisable_comparable_and_conflict_denominators(monke
 
 
 # ==============================================================================
-# 5. CLI Flags (`--return-segment-steps`, `--trip-mode`, `--full-eval-every`) & Smoke Run
+# 5. M5TrainConfig Defaults (`return_segment_steps`, `trip_mode`, `full_eval_every`) & Smoke Run
 # ==============================================================================
 def test_cli_return_segment_steps_full_eval_every_and_e2e_smoke(tmp_path: Path) -> None:
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    from scripts.train_m5 import args_to_train_config, build_arg_parser
-
-    ap = build_arg_parser()
-    # Defaults include dev-wired-normal-12x5, return_segment_steps=0, trip_mode="absorbing_lex", full_eval_every=0
-    def_cfg = args_to_train_config(ap.parse_args([]))
+    def_cfg = M5TrainConfig()
     assert def_cfg.return_segment_steps == 0
     assert def_cfg.trip_mode == "absorbing_lex"
     assert def_cfg.full_eval_every == 0
@@ -611,25 +605,7 @@ def test_cli_return_segment_steps_full_eval_every_and_e2e_smoke(tmp_path: Path) 
     assert "dev-wired-normal-12x5" in def_cfg.eval_suites
     assert len(def_cfg.eval_suites) == 7
 
-    # Explicit overrides
     out_dir = tmp_path / "m5_576_smoke"
-    ov_args = ap.parse_args(
-        [
-            "--out", str(out_dir),
-            "--return-segment-steps", "256",
-            "--trip-mode", "absorbing",
-            "--full-eval-every", "500",
-            "--final-full-eval",
-        ]
-    )
-    ov_cfg = args_to_train_config(ov_args)
-    assert ov_cfg.return_segment_steps == 256
-    assert ov_cfg.trip_mode == "absorbing"
-    assert ov_cfg.full_eval_every == 500
-    assert ov_cfg.final_full_eval is True
-
-    no_fin_cfg = args_to_train_config(ap.parse_args(["--no-final-full-eval"]))
-    assert no_fin_cfg.final_full_eval is False
 
     # End-to-end tiny smoke run exercising screening (`best.pt`), scheduled full eval (`eval_full_720_step2.json`
     # + `best_full720.pt`), and strict RFC-8259 denominator telemetry in `metrics.jsonl`!

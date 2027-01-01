@@ -599,27 +599,17 @@ def test_parameter_dependent_cache_isolation_learned_gated_vs_fixed_stats() -> N
 
 
 # ==============================================================================
-# 6. CLI & M5TrainConfig Wiring (`scripts/train_m5.py`) + BF16 / Tiled End-to-End
+# 6. M5TrainConfig Wiring + BF16 / Tiled End-to-End
 # ==============================================================================
-def test_train_m5_cli_and_config_wiring() -> None:
-    script_path = Path(__file__).resolve().parent.parent / "scripts" / "train_m5.py"
-    spec = importlib.util.spec_from_file_location("train_m5_cli_mod", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    ap = mod.build_arg_parser()
-    args = ap.parse_args(
-        [
-            "--size", "tiny",
-            "--temporal-mode", "gated_linear",
-            "--pair-mem-mode", "learned_gated",
-            "--refresh-cache-policy", "recompute",
-            "--tile-axial-c", "16",
-            "--device", "cpu",
-        ]
+def test_train_m5_config_wiring_and_bf16_tiled_smoke() -> None:
+    tcfg = M5TrainConfig(
+        size="tiny",
+        temporal_mode="gated_linear",
+        pair_mem_mode="learned_gated",
+        refresh_cache_policy="recompute",
+        tile_axial_c=16,
+        device="cpu",
     )
-    tcfg = mod.args_to_train_config(args)
     assert tcfg.temporal_mode == "gated_linear"
     assert tcfg.pair_mem_mode == "learned_gated"
     assert tcfg.refresh_cache_policy == "recompute"
