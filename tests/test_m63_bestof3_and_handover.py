@@ -225,6 +225,7 @@ def test_best_of_3_safety_dominance_margin_and_hard_quiet_blind_blocking() -> No
     tel = sel.telemetry
     for key in (
         "b3_stu_win", "b3_omni_win", "b3_ora_win",
+        "b3_dag_rate", "b3_dag_on_ora_win",
         "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
     ):
         assert key in tel and math.isfinite(float(tel[key])), f"Missing/non-finite {key}"
@@ -232,27 +233,33 @@ def test_best_of_3_safety_dominance_margin_and_hard_quiet_blind_blocking() -> No
     assert tel["b3_ora_win"] == pytest.approx(2.0 / 8.0)
     assert tel["b3_omni_win"] == pytest.approx(2.0 / 8.0)
     assert tel["b3_stu_win"] == pytest.approx(3.0 / 8.0)
+    assert tel["b3_dag_rate"] == pytest.approx(3.0 / 8.0)       # u=0 (decoupled on Ora win), u=1, u=5
+    assert tel["b3_dag_on_ora_win"] == pytest.approx(1.0 / 8.0)  # u=0 ONLY (u=2 has safe_omni=False!)
     assert tel["b3_ora_eligible_frac"] == pytest.approx(6.0 / 8.0)
     assert tel["b3_quiet_ora_blocked"] == 1
     assert tel["b3_blind_ora_blocked"] == 1
 
-    # Verify exact row selections:
-    #   u=0: Ora (2) ONLY (no S_dag)
+    # Verify exact row selections (decoupled Student-state DAgger on safe-OmniPlan beats Student):
+    #   u=0: BOTH S_dag (0) with w = 0.50 * w_omni_win AND Ora (2) with w = w_ora_win!
     #   u=1: S_dag (3) + O (4)
-    #   u=2: Ora (8) ONLY with w_max=3.0
+    #   u=2: Ora (8) ONLY with w_max=3.0 (NO S_dag row 6 because safe_omni=False!)
     #   u=3: S (9) ONLY with self_anchor=0.15
     #   u=4 (quiet, S wins): S (12) ONLY with quiet_weight * self_anchor = 0.30 (Ora row 14 MUST NOT appear!)
     #   u=5 (blind, O wins): S_dag (15) + O (16) (Ora row 17 MUST NOT appear!)
     #   u=6 (all trip): S (18) with weight 0.0
     #   u=7 (S wins): S (21) with self_anchor=0.15
-    assert sel.keep_rows.tolist() == [2, 3, 4, 8, 9, 12, 15, 16, 18, 21]
+    assert sel.keep_rows.tolist() == [0, 2, 3, 4, 8, 9, 12, 15, 16, 18, 21]
+    assert 6 not in sel.keep_rows.tolist(), "Unsafe public teacher (u=2) MUST NOT emit S_dag row!"
     assert 14 not in sel.keep_rows.tolist(), "Quiet unit MUST NEVER select Oracle row!"
     assert 17 not in sel.keep_rows.tolist(), "Blind/ineligible unit MUST NEVER select Oracle row!"
-    assert sel.is_ora_win.tolist() == [True, False, False, True, False, False, False, False, False, False]
-    assert sel.is_all_trip.tolist() == [False, False, False, False, False, False, False, False, True, False]
+    assert sel.is_ora_win.tolist() == [False, True, False, False, True, False, False, False, False, False, False]
+    assert sel.is_stu_dagger.tolist() == [True, False, True, False, False, False, False, True, False, False, False]
+    assert sel.is_all_trip.tolist() == [False, False, False, False, False, False, False, False, False, True, False]
 
-    # Weight checks: u=2 (Ora rescued double-trip -> w_max=3.0), u=4 (quiet_weight=2.0 * 0.15 = 0.30), u=6 (0.0)
+    # Weight checks: u=0 S_dag & Ora, u=2 (Ora rescued double-trip -> w_max=3.0), u=4 (quiet_weight=2.0 * 0.15 = 0.30), u=6 (0.0)
     row_to_w = {int(r): float(w) for r, w in zip(sel.keep_rows.tolist(), sel.unit_w.tolist())}
+    w_omni_u0 = 0.15 + (3.0 - 0.15) * (5.0 / 10.0)
+    assert row_to_w[0] == pytest.approx(0.50 * w_omni_u0, rel=1e-6)
     assert row_to_w[2] == pytest.approx(0.15 + (3.0 - 0.15) * (6.0 / 10.0), rel=1e-6)
     assert row_to_w[8] == pytest.approx(3.0, rel=1e-6)
     assert row_to_w[12] == pytest.approx(0.30, rel=1e-6)
@@ -270,6 +277,78 @@ def test_best_of_3_safety_dominance_margin_and_hard_quiet_blind_blocking() -> No
     assert torch.equal(sel_2d.keep_rows, sel.keep_rows)
     assert torch.equal(sel_2d.unit_w, sel.unit_w)
     assert torch.equal(sel_2d.winner, sel.winner)
+
+
+def test_best_of_3_decoupled_dagger_edge_cases_and_disjoint_roles() -> None:
+    """Exhaustive unit matrix for decoupled Student-state DAgger on Oracle wins & role-flag mutual exclusion:
+      (a) Ora-win + safe OmniPlan beats Student (safe & tripped Student) -> keeps BOTH S_dag & Ora with exact weights;
+      (c) Ora-win + unsafe OmniPlan OR delta_rel_so <= d_min OR Student beats OmniPlan OR dagger_eligible=False -> ZERO DAgger;
+      (d) All-trip & quiet/blind anti-leak boundaries remain 100% intact.
+    """
+    cost_stu = torch.tensor([10.0, 2.0, 10.0, 10.0, 5.0, 10.0, 500.0, 10.0, 10.0])
+    safe_stu = torch.tensor([True, False, True, True, True, True, False, True, True])
+    cost_omni = torch.tensor([5.0, 8.0, 1.0, 9.6, 8.0, 4.0, 500.0, 5.0, 5.0])
+    safe_omni = torch.tensor([True, True, False, True, True, True, False, True, True])
+    cost_ora = torch.tensor([3.0, 4.0, 2.0, 4.0, 3.0, 2.0, 500.0, 0.0, 0.0])
+    safe_ora = torch.tensor([True, True, True, True, True, True, False, True, True])
+    quiet_mask = torch.tensor([False, False, False, False, False, False, False, True, False])
+    blind_mask = torch.tensor([False, False, False, False, False, False, False, False, True])
+    ora_eligible = torch.ones(9, dtype=torch.bool)
+    dagger_eligible = torch.tensor([True, True, True, True, True, False, True, True, True])
+
+    sel = compute_best_of_3_outcomes_and_weights(
+        cost_stu, safe_stu, cost_omni, safe_omni, cost_ora, safe_ora,
+        quiet_mask=quiet_mask, ora_eligible=ora_eligible, dagger_eligible=dagger_eligible,
+        blind_mask=blind_mask, ora_margin=0.02, quiet_weight=1.0,
+        w_min=0.15, w_max=3.0, self_anchor=0.15, dagger_mult=0.50, dagger_delta_min=0.05,
+        use_omni=True,
+    )
+    # Winners: u=0..5 Ora(2), u=6 all_trip(-1), u=7 quiet->O(1), u=8 blind->O(1)
+    assert sel.winner.tolist() == [2, 2, 2, 2, 2, 2, -1, 1, 1]
+    # Kept rows:
+    #   u=0: S_dag(0) + Ora(2)
+    #   u=1 (S tripped, O safe, Ora safe): S_dag(3) + Ora(5)
+    #   u=2 (O tripped): Ora(8) ONLY
+    #   u=3 (delta_rel_so=0.04 <= 0.05): Ora(11) ONLY
+    #   u=4 (S beats O): Ora(14) ONLY
+    #   u=5 (dagger_eligible=False): Ora(17) ONLY
+    #   u=6 (all trip): S(18) ONLY
+    #   u=7 (quiet -> Ora blocked): S_dag(21) + O(22)
+    #   u=8 (blind -> Ora blocked): S_dag(24) + O(25)
+    assert sel.keep_rows.tolist() == [0, 2, 3, 5, 8, 11, 14, 17, 18, 21, 22, 24, 25]
+    assert sel.telemetry["b3_ora_win"] == pytest.approx(6.0 / 9.0)
+    assert sel.telemetry["b3_dag_rate"] == pytest.approx(4.0 / 9.0)
+    assert sel.telemetry["b3_dag_on_ora_win"] == pytest.approx(2.0 / 9.0)
+    assert sel.telemetry["b3_quiet_ora_blocked"] == 1
+    assert sel.telemetry["b3_blind_ora_blocked"] == 1
+
+    # Zero collision: EVERY kept row carries EXACTLY ONE role flag!
+    role_sum = (
+        sel.is_stu_win.int()
+        + sel.is_omni_win.int()
+        + sel.is_ora_win.int()
+        + sel.is_stu_dagger.int()
+        + sel.is_all_trip.int()
+    )
+    assert torch.equal(role_sum, torch.ones_like(role_sum))
+
+    row_to_w = {int(r): float(w) for r, w in zip(sel.keep_rows.tolist(), sel.unit_w.tolist())}
+    assert row_to_w[0] == pytest.approx(0.50 * (0.15 + 2.85 * 0.5), rel=1e-6)
+    assert row_to_w[2] == pytest.approx(0.15 + 2.85 * 0.7, rel=1e-6)
+    assert row_to_w[3] == pytest.approx(0.50 * 3.0, rel=1e-6)  # S tripped, O safe -> delta_rel_so=1.0 -> w_max
+    assert row_to_w[5] == pytest.approx(3.0, rel=1e-6)         # S tripped, Ora safe -> delta_rel_ora=1.0 -> w_max
+    assert row_to_w[18] == pytest.approx(0.0, abs=1e-8)
+
+    # Disabling public teacher (`use_omni=False`) or `dagger_mult=0.0` suppresses ALL DAgger rows
+    for kw in (dict(use_omni=False), dict(use_omni=True, dagger_mult=0.0)):
+        sel_off = compute_best_of_3_outcomes_and_weights(
+            cost_stu, safe_stu, cost_omni, safe_omni, cost_ora, safe_ora,
+            quiet_mask=quiet_mask, ora_eligible=ora_eligible, dagger_eligible=dagger_eligible,
+            blind_mask=blind_mask, ora_margin=0.02, **kw,
+        )
+        assert not bool(sel_off.is_stu_dagger.any().item())
+        assert sel_off.telemetry["b3_dag_rate"] == 0.0
+        assert sel_off.telemetry["b3_dag_on_ora_win"] == 0.0
 
 
 # ==============================================================================
@@ -536,16 +615,191 @@ def test_end_to_end_two_step_m63_all_flags_on(tmp_path: Path, teacher: str) -> N
     assert len(rows) == 2
     req_b3_keys = (
         "b3_stu_win", "b3_omni_win", "b3_ora_win",
+        "b3_dag_rate", "b3_dag_on_ora_win",
         "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
+        "t_relabel_s",
     )
     for r in rows:
         for k in req_b3_keys:
             assert k in r and r[k] is not None and math.isfinite(float(r[k])), f"Missing/non-finite {k} in metrics.jsonl"
+        assert float(r["t_relabel_s"]) >= 0.0
+        assert "t_relabel_s" not in r["step_timers"], "t_relabel_s must stay top-level (not double-counted in step_timers)!"
+        if teacher == "oracle":
+            assert r["b3_dag_rate"] == 0.0
+            assert r["b3_dag_on_ora_win"] == 0.0
+            assert r["t_relabel_s"] == 0.0
         assert math.isfinite(float(r["loss_total"]))
         assert math.isfinite(float(r["loss_pi"]))
         assert math.isfinite(float(r["loss_aux"]))
         assert math.isfinite(float(r["grad_norm"]))
         assert r["sel_bce"] is not None and math.isfinite(float(r["sel_bce"]))
+
+
+def test_trainer_decoupled_dagger_pretrip_mask_plan_mask_and_3path_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify decoupled Student-state DAgger on Oracle wins across ALL 3 B3 collector paths:
+      1. `b3_fastpath=True, cuda_graph_rollout=False` (`aio/m6/b3_fastpath.py::run_fast_best_of_3_rollout`)
+      2. `b3_fastpath=True, cuda_graph_rollout=True`  (`aio/m6/trainer.py::_phase1_collect_best_of_3_fastpath`)
+      3. `b3_fastpath=False`                          (`aio/m6/trainer.py::_phase1_collect_best_of_3`)
+    Forces Oracle win on BOTH units while OmniPlan beats Student (unit 0: Student safe with higher cost;
+    unit 1: Student trips mid-episode at t_i=3 while OmniPlan & Oracle stay safe). Asserts:
+      - `b3_ora_win == 1.0`, `b3_dag_rate == 1.0`, `b3_dag_on_ora_win == 1.0`, `b3_b_out == 4`, `t_relabel_s > 0.0`;
+      - Unit 1 Student DAgger row relabels ONLY pre-trip `alive` ticks (`t < 4`) and masks post-trip (`t >= 4`);
+      - `plan_mask` remains strictly Oracle-branch-only (all False on Student DAgger rows);
+      - All 3 collector paths match bit-identically / `< 1e-5` on `unit_w`, `oracle_a_can`, `action_mask`, `plan_mask`!
+    """
+    import copy
+    import aio.m6.b3_fastpath as b3_mod
+
+    omni = _tiny_omni(9355)
+    pre_steps, t_ctrl, trip_tick = 2, 8, 3
+    # Deterministic non-zero OmniPlan relabeling output so we verify relabeling != zero-action Student
+    orig_fwd_step = omni.forward_step
+    orig_fwd_seq = omni.forward_seq
+
+    def _const_omni_step(cv_f, mv_f, pair, cm, mm, state=None, **kw):
+        _, a, b, c, d, st = orig_fwd_step(cv_f, mv_f, pair, cm, mm, state, **kw)
+        return torch.full_like(mm, 0.25), a, b, c, d, st
+
+    def _const_omni_seq(cv_f, mv_f, pair, cm, mm, **kw):
+        _, *rest = orig_fwd_seq(cv_f, mv_f, pair, cm, mm, **kw)
+        return (torch.full_like(mm, 0.25), *rest)
+
+    monkeypatch.setattr(omni, "forward_step", _const_omni_step)
+    monkeypatch.setattr(omni, "forward_seq", _const_omni_seq)
+
+    # Wrap hflash_step to inject deterministic Student-branch costs/trip while keeping Oracle best & OmniPlan safe > Student:
+    #   - Legacy layout (3*B=6): Student=[0, 3], OmniPlan=[1, 4], Oracle=[2, 5]
+    #   - Compacted layout (2*B+K=6): Student=[0, 1], OmniPlan=[2, 3], Oracle=[4, 5]
+    orig_step_tr = m6_tr.hflash_step
+    orig_step_b3 = b3_mod.hflash_step
+
+    def _make_step_spy(is_compacted: bool):
+        stu_rows = (0, 1) if is_compacted else (0, 3)
+        omni_rows = (2, 3) if is_compacted else (1, 4)
+        ora_rows = (4, 5) if is_compacted else (2, 5)
+        base_fn = orig_step_b3 if is_compacted else orig_step_tr
+
+        def _spy_step(batch, state, action, k_sim, **kw):
+            st_next, out = base_fn(batch, state, action, k_sim, **kw)
+            if int(batch.n) == 6 and int(k_sim) >= pre_steps:
+                t_i = int(k_sim) - pre_steps
+                loss_new = out.loss.clone()
+                trip_new = out.trip.clone()
+                fail_new = out.fail.clone()
+                # Safe deterministic costs: Student(10.0) > OmniPlan(4.0) > Oracle(1.0)
+                for r in stu_rows:
+                    loss_new[r] = 10.0
+                for r in omni_rows:
+                    loss_new[r] = 4.0
+                    trip_new[r] = False
+                    fail_new[r] = False
+                for r in ora_rows:
+                    loss_new[r] = 1.0
+                    trip_new[r] = False
+                    fail_new[r] = False
+                # Force Student unit 1 to trip at tick `t_i == trip_tick`
+                if t_i == trip_tick:
+                    trip_new[stu_rows[1]] = True
+                    st_next.tripped[stu_rows[1]] = True
+                out = out.__class__(
+                    **{**out.__dict__, "loss": loss_new, "trip": trip_new, "fail": fail_new}
+                )
+            return st_next, out
+
+        return _spy_step
+
+    base_kw: dict[str, Any] = dict(
+        obs_version="clean_v2",
+        action_space="box_v2",
+        edge_gate_mode="softmax_sink",
+        selective_graph=True,
+        phase1_teacher="omniplan",
+        phase1_teacher_ckpt="<mem>",
+        phase1_best_of_3=True,
+        phase1_batch_size=6,  # B_tri = 2
+        episode_steps=t_ctrl,
+        max_prehistory=pre_steps,
+        aux_coef=0.15,
+        oracle_horizon=24,
+    )
+    tkt_fn = lambda i, c: _linear_ticket(i, batch_size=c.batch_size, prehistory_steps=pre_steps, prior_mode="full", quiet=False)  # noqa: E731
+
+    results: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    ref_pol_sd = None
+    ref_ema_sd = None
+    ref_aux_sd = None
+    for tag, fast_kw, is_comp in (
+        ("legacy", dict(b3_fastpath=False, cuda_graph_rollout=False, shape_bucketing=False), False),
+        ("fast_b3", dict(b3_fastpath=True, cuda_graph_rollout=False, shape_bucketing=False), True),
+        ("fast_roof", dict(b3_fastpath=True, cuda_graph_rollout=True, shape_bucketing=False), True),
+    ):
+        tr = M6Trainer(
+            _base_cfg(tmp_path / f"decoupled_{tag}", **base_kw, **fast_kw),
+            ticket_sampler=tkt_fn,
+            batch_builder=_build_linear_err_batch,
+            phase1_teacher_policy=omni,
+        )
+        if ref_pol_sd is None:
+            with torch.no_grad():
+                tr.policy.mu_head[3].weight.zero_()
+                if tr.policy.mu_head[3].bias is not None:
+                    tr.policy.mu_head[3].bias.zero_()
+            ref_pol_sd = copy.deepcopy(tr.policy.state_dict())
+            ref_ema_sd = copy.deepcopy(tr.ema_policy.state_dict())
+            ref_aux_sd = copy.deepcopy(tr.aux_heads.state_dict()) if tr.aux_heads is not None else None
+        else:
+            tr.policy.load_state_dict(ref_pol_sd, strict=True)
+            tr.ema_policy.load_state_dict(ref_ema_sd, strict=True)
+            if tr.aux_heads is not None and ref_aux_sd is not None:
+                tr.aux_heads.load_state_dict(ref_aux_sd, strict=True)
+
+        spy = _make_step_spy(is_comp)
+        monkeypatch.setattr(m6_tr, "hflash_step", spy)
+        monkeypatch.setattr(b3_mod, "hflash_step", spy)
+        results[tag] = tr.phase1_collect(1, p_student=0.0)
+
+    for tag, (traj, cs) in results.items():
+        assert cs["b3_ora_win"] == pytest.approx(1.0), f"[{tag}] expected 100% Oracle win"
+        assert cs["b3_dag_rate"] == pytest.approx(1.0), f"[{tag}] expected 100% decoupled DAgger rate"
+        assert cs["b3_dag_on_ora_win"] == pytest.approx(1.0), f"[{tag}] expected 100% DAgger on Ora win"
+        assert cs["b3_b_out"] == 4, f"[{tag}] expected 2 S_dag + 2 Ora rows"
+        assert isinstance(cs["t_relabel_s"], float) and cs["t_relabel_s"] > 0.0, f"[{tag}] expected positive t_relabel_s"
+
+        # Row order in keep_rows: [0=S_dag(u0), 2=Ora(u0), 3=S_dag(u1), 5=Ora(u1)]
+        # Exact decoupled weights:
+        #   u0: delta_rel_so=(10-4)/10=0.6 -> w_s=0.5*(0.15+2.85*0.6); delta_rel_ora=(10-1)/10=0.9 -> w_c=0.15+2.85*0.9
+        #   u1: Student tripped, O safe, Ora safe -> delta_rel_so=1.0 -> w_s=0.5*3.0=1.5; w_c=3.0
+        exp_w = torch.tensor([0.5 * (0.15 + 2.85 * 0.6), 0.15 + 2.85 * 0.9, 1.5, 3.0], dtype=torch.float32)
+        assert torch.allclose(traj["unit_w"], exp_w, atol=1e-5), f"[{tag}] unit_w={traj['unit_w']} vs {exp_w}"
+
+        # Unit 1 S_dag (row 2): pre-trip ticks [0..3] alive & relabeled; post-trip ticks [4..7] dead & masked!
+        assert bool(traj["alive_ctrl"][2, : trip_tick + 1].all().item()), f"[{tag}] pre-trip ticks must be alive"
+        assert not bool(traj["alive_ctrl"][2, trip_tick + 1 :].any().item()), f"[{tag}] post-trip ticks must be dead"
+        assert bool(traj["action_mask"][2, : trip_tick + 1].any().item()), f"[{tag}] pre-trip ticks must be relabeled"
+        assert not bool(traj["action_mask"][2, trip_tick + 1 :].any().item()), f"[{tag}] post-trip action_mask MUST be False!"
+
+        # Relabeled Student DAgger actions must be non-zero (from OmniPlan, not zero-action Student!)
+        assert float(traj["oracle_a_can"][0].abs().max().item()) > 1e-2, f"[{tag}] u0 S_dag must be relabeled by OmniPlan"
+        assert float(traj["oracle_a_can"][2, : trip_tick + 1].abs().max().item()) > 1e-2, f"[{tag}] u1 S_dag pre-trip must be relabeled"
+
+        # plan_mask MUST remain strictly Oracle-branch-only (rows 1 & 3 ONLY, all False on S_dag rows 0 & 2!)
+        assert "plan_mask" in traj
+        assert not bool(traj["plan_mask"][0].any().item()), f"[{tag}] plan_mask leaked onto S_dag u0!"
+        assert not bool(traj["plan_mask"][2].any().item()), f"[{tag}] plan_mask leaked onto S_dag u1!"
+        assert bool(traj["plan_mask"][1].any().item()) and bool(traj["plan_mask"][3].any().item())
+
+    # Exact parity across all 3 B3 collector paths (legacy vs fast_b3 vs fast_roof)!
+    traj_leg, _ = results["legacy"]
+    for tag in ("fast_b3", "fast_roof"):
+        traj_f, _ = results[tag]
+        assert torch.equal(traj_f["action_mask"], traj_leg["action_mask"]), f"[{tag}] action_mask diverged"
+        assert torch.equal(traj_f["alive_ctrl"], traj_leg["alive_ctrl"]), f"[{tag}] alive_ctrl diverged"
+        assert torch.equal(traj_f["plan_mask"], traj_leg["plan_mask"]), f"[{tag}] plan_mask diverged"
+        assert torch.equal(traj_f["dir_known"], traj_leg["dir_known"]), f"[{tag}] dir_known diverged"
+        assert float((traj_f["unit_w"] - traj_leg["unit_w"]).abs().max().item()) < 1e-6
+        assert float((traj_f["oracle_a_can"] - traj_leg["oracle_a_can"]).abs().max().item()) < 1e-5
 
 
 def test_handover_curriculum_covers_continuous_scale_and_all_five_modes(tmp_path: Path) -> None:

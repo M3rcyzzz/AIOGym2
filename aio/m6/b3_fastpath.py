@@ -1349,7 +1349,7 @@ def scatter_b3_outcomes(
 
     Mathematically `0.000e+00` identical to running all `3*B` branches on every field of
     `BestOf3RolloutSelection` (`keep_rows`, `unit_w`, `winner`, all role masks, `delta_rel`, and all
-    17 telemetry scalars).
+    telemetry scalars).
     """
     if int(costs_comp.shape[0]) != compactor.b_comp:
         raise ValueError(f"Expected costs_comp dim 0 == {compactor.b_comp}, got {tuple(costs_comp.shape)}")
@@ -3290,10 +3290,12 @@ def run_fast_best_of_3_rollout(
     if float(self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
         act_mask_c[b3_out.keep_comp_rows[b3_sel.is_stu_win]] = False
 
-    # OmniPlan student-state DAgger relabeling when Branch 1 wins (Student rows are `[0:B]` directly!)
+    # Public-teacher student-state DAgger relabeling (decoupled from Oracle win; Student rows are `[0:B]` directly!)
+    t_relabel_s = 0.0
     k_dag = int(b3_sel.is_stu_dagger.sum().item())
     t_net = teacher_net if teacher_net is not None else (teacher_ctl.net if teacher_ctl is not None else None)
     if use_omni and k_dag > 0 and t_net is not None and int(t_ctrl) > 0:
+        t0_relabel = time.perf_counter()
         dag_u_idx = b3_out.keep_units[b3_sel.is_stu_dagger]
         t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
             torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
@@ -3332,7 +3334,9 @@ def run_fast_best_of_3_rollout(
         am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
         ora_all_c[dag_u_idx] = ora_dag_g
         act_mask_c[dag_u_idx] = am_dag
+        t_relabel_s = float(time.perf_counter() - t0_relabel)
     elif branch1_is_public_ref and k_dag > 0 and ema_policy is not None and int(t_ctrl) > 0:
+        t0_relabel = time.perf_counter()
         dag_u_idx = b3_out.keep_units[b3_sel.is_stu_dagger]
         f_dag = tuple(
             torch.stack([t[comp.stu_slice] for t in seq_buf[k]], dim=1).index_select(0, dag_u_idx)
@@ -3385,6 +3389,7 @@ def run_fast_best_of_3_rollout(
         am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
         ora_all_c[dag_u_idx] = ora_dag_g
         act_mask_c[dag_u_idx] = am_dag
+        t_relabel_s = float(time.perf_counter() - t0_relabel)
 
     dir_known_c = torch.ones((B_comp, M), device=dev, dtype=torch.bool)
     if not (use_omni or branch1_is_public_ref):
@@ -3427,6 +3432,7 @@ def run_fast_best_of_3_rollout(
         "b3_row_savings_frac": float(comp.rollout_row_savings_frac),
         "sim_ticks": int(B_tri * int(pre_steps) + B_comp * int(t_ctrl)),
         "t_rollout_s": float(time.perf_counter() - t0_r),
+        "t_relabel_s": float(t_relabel_s),
         **{f"b3_fast_{k}": v for k, v in ora_runner.stats.to_dict().items()},
     }
     return traj, telemetry, ora_runner.stats

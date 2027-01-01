@@ -186,10 +186,13 @@ def _assert_collect_and_update_parity(
 
     for k in (
         "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_tie_rate", "b3_all_trip_rate",
+        "b3_dag_rate", "b3_dag_on_ora_win",
         "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
         "b3_b_out",
     ):
         assert cs_fast[k] == pytest.approx(cs_ref[k], abs=1e-6), f"Telemetry {k}: fast={cs_fast[k]} vs ref={cs_ref[k]}"
+    assert isinstance(cs_fast["t_relabel_s"], float) and cs_fast["t_relabel_s"] >= 0.0
+    assert isinstance(cs_ref["t_relabel_s"], float) and cs_ref["t_relabel_s"] >= 0.0
     for k in ("b3_op_stu", "b3_op_omni", "b3_op_ora", "b3_mean_unit_w"):
         if math.isfinite(float(cs_ref[k])):
             assert float(cs_fast[k]) == pytest.approx(float(cs_ref[k]), rel=1e-4, abs=1e-4), (
@@ -940,5 +943,8 @@ def test_continuous_scale_prefetcher_and_s6209_checkpoint_resume(tmp_path: Path)
     rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) == 2
     assert rows[1]["step"] == 2
-    for key in ("b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_b_comp", "b3_k_ora", "b3_row_savings_frac"):
+    for key in (
+        "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_dag_rate", "b3_dag_on_ora_win",
+        "b3_b_comp", "b3_k_ora", "b3_row_savings_frac", "t_relabel_s",
+    ):
         assert key in rows[1] and math.isfinite(float(rows[1][key]))

@@ -435,6 +435,11 @@ def compute_best_of_3_outcomes_and_weights(
       - Whenever `Ora` does not win, falls back cleanly to exact dual-rollout Student-vs-OmniPlan
         selection & weighting (honoring `dagger_eligible`), with optional `quiet_weight` multiplier
         applied to quiet-unit weights (identity when `quiet_weight == 1.0`).
+      - Student-state DAgger recovery (`dag_u`) is decoupled from `~ora_win_u`: whenever `use_omni`
+        is True and the public teacher is safe and beats Student beyond `dagger_delta_min` on an
+        eligible unit (`omni_win_so & (delta_rel_so > d_min)`), Student's own trajectory row
+        (`3*u + 0`) is ALSO kept for public-teacher DAgger relabeling even when Oracle (`3*u + 2`)
+        wins on that unit.
     """
     if cost_omni.shape != cost_stu.shape or cost_ora.shape != cost_stu.shape:
         raise ValueError(
@@ -521,10 +526,13 @@ def compute_best_of_3_outcomes_and_weights(
     winner = torch.where(omni_win_u | tie_u, torch.ones_like(winner), winner)
     winner = torch.where(ora_win_u, torch.full_like(winner, 2), winner)
 
-    # Continuous regret weights matching compute_dual_outcomes_and_weights on non-Oracle units
+    # Continuous regret weights matching compute_dual_outcomes_and_weights on non-Oracle units.
+    # Decouple Student-state DAgger recovery (`dag_u`) from `~ora_win_u`: even when Oracle wins
+    # (`3*u + 2`), if the safe public teacher meaningfully beats Student (`omni_win_so`), also keep
+    # Student's own trajectory row (`3*u + 0`) for public-teacher DAgger relabeling.
     w_omni_win = w_lo + (w_hi - w_lo) * delta_rel_so.clamp_min(0.0)
     w_ora_win = w_lo + (w_hi - w_lo) * delta_rel_ora.clamp_min(0.0)
-    dag_u = omni_win_u & bool(use_omni) & dag_elig & (delta_rel_so > d_min) & (d_mul > 0.0)
+    dag_u = omni_win_so & bool(use_omni) & dag_elig & (delta_rel_so > d_min) & (d_mul > 0.0)
 
     q_mult = torch.where(q_mask, torch.full_like(j_stu, qw), torch.ones_like(j_stu))
     w_s = torch.where(
@@ -573,6 +581,8 @@ def compute_best_of_3_outcomes_and_weights(
         "b3_mean_regret": float(delta_rel.mean().item()) if b_tri > 0 else 0.0,
         "b3_mean_unit_w": float(unit_w.mean().item()) if unit_w.numel() > 0 else 0.0,
         "b3_b_out": int(keep_rows.numel()),
+        "b3_dag_rate": float(dag_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_dag_on_ora_win": float((dag_u & ora_win_u).float().mean().item()) if b_tri > 0 else 0.0,
     }
     return BestOf3RolloutSelection(
         keep_rows=keep_rows,
