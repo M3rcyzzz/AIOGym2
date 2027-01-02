@@ -324,8 +324,8 @@ def test_hold_live_full720_reproduces_comment_14_zero_knocked_out() -> None:
     assert summary["quiet33"]["pre32_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
 
     assert summary["active25"]["n"] == 25
-    assert summary["active25"]["pre32_in_band_pct"] == pytest.approx(52.42, abs=0.05)
-    assert summary["active25"]["post96_in_band_pct"] == pytest.approx(39.36, abs=0.05)
+    assert summary["active25"]["pre32_in_band_pct"] == pytest.approx(51.41, abs=0.05)
+    assert summary["active25"]["post96_in_band_pct"] == pytest.approx(37.13, abs=0.05)
     assert summary["active25"]["pre32_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
 
     _ = summarize_hold_window_split(hold_rep)  # warm cache

@@ -47,8 +47,8 @@
         "hold_score": 0.0,
         "oracle_anchor": 100.0,
         "oracle_eval_score": 90.91,
-        "static_mpc_score": 74.51,
-        "omniplan_score": 45.57,
+        "static_mpc_score": 76.82,
+        "omniplan_score": 45.44,
         "hold_safe_pct": 100.0,
         "oracle_safe_pct": 100.0,
         "static_mpc_safe_pct": 100.0,
@@ -375,16 +375,17 @@
           "steps": 384,
           "batch_sha256": "846766e0e03d737545550daedd7378d52d446c941df21f9d9b6ae04b6f8fcff8",
           "batch_digest": "hflash-batch",
-          "tau_floor": 1.075383,
+          "tau_floor": 1.388291,
           "anchor_sources": [
             "exact_linear_now",
             "exact_linear_damped",
-            "wired_exact_m20",
+            "wired_volterra_m20",
+            "wired_volterra_m3",
             "hold"
           ],
           "anchor_audit": {
             "passed": false,
-            "detail": "n=8, tau_floor=1.0754, min_gap=0.0000, median_gap=10.7538, below_floor=1, hold_fail=0, hold_trip=0, oracle_beaten=none"
+            "detail": "n=8, tau_floor=1.3883, min_gap=0.0000, median_gap=13.8829, below_floor=1 [7], hold_fail=0, hold_trip=0, oracle_beaten=none"
           },
           "hold_losses": [
             2.01567,
@@ -399,22 +400,22 @@
           "oracle_losses": [
             0.090119,
             47.988729,
-            22.201259,
+            12.192608,
             2.45597,
             99.720537,
-            2.210179,
-            0.421383,
+            1.497438,
+            0.189854,
             18.558253
           ],
           "static_mpc_losses": [
             0.128928,
-            49.161593,
-            65.295115,
-            3.68592,
-            164.237506,
-            2.797984,
-            0.67569,
-            37.20722
+            58.48959,
+            16.070626,
+            4.139499,
+            157.663337,
+            5.02377,
+            1.763467,
+            27.089175
           ],
           "hold_full_losses": [
             1.742811,
@@ -429,22 +430,22 @@
           "oracle_full_losses": [
             0.077931,
             44.364715,
-            21.06635,
+            11.631111,
             2.093992,
             90.388578,
-            2.016352,
-            0.38517,
+            1.367955,
+            0.173539,
             17.158768
           ],
           "static_mpc_full_losses": [
             0.111524,
-            45.450758,
-            61.691287,
-            3.141566,
-            150.609021,
-            2.553174,
-            0.618732,
-            34.399364
+            54.074303,
+            15.286951,
+            3.526594,
+            144.923712,
+            4.582554,
+            1.612654,
+            25.045424
           ],
           "hold_failed": [
             false,
@@ -469,11 +470,11 @@
           "hold_tripped_units": [],
           "hold_failed_units": [],
           "hold_mean_scored_loss": 68.803314,
-          "oracle_mean_scored_loss": 24.205804,
-          "static_mpc_mean_scored_loss": 40.398744,
+          "oracle_mean_scored_loss": 22.836689,
+          "static_mpc_mean_scored_loss": 33.796049,
           "hold_mean_loss": 62.93355,
-          "oracle_mean_loss": 22.193982,
-          "static_mpc_mean_loss": 37.321928,
+          "oracle_mean_loss": 20.907074,
+          "static_mpc_mean_loss": 31.145464,
           "hold_safe_pct": 100.0,
           "oracle_safe_pct": 100.0,
           "static_mpc_safe_pct": 100.0,
@@ -492,8 +493,8 @@
           "scores": {
             "hold": 0.0,
             "oracle": 87.5,
-            "static_mpc": 44.5408,
-            "omniplan": 9.3251
+            "static_mpc": 57.8274,
+            "omniplan": 8.4171
           },
           "omniplan_losses": [
             0.547618,
@@ -529,11 +530,12 @@
           "batch_digest": "hflash-batch",
           "tau_floor": 3.645774,
           "anchor_sources": [
-            "exact_linear_now"
+            "exact_linear_now",
+            "wired_volterra_m3"
           ],
           "anchor_audit": {
             "passed": true,
-            "detail": "n=4, tau_floor=3.6458, min_gap=6.2003, median_gap=36.4577, below_floor=0, hold_fail=0, hold_trip=0, oracle_beaten=none"
+            "detail": "n=4, tau_floor=3.6458, min_gap=6.3147, median_gap=36.4577, below_floor=0, hold_fail=0, hold_trip=0, oracle_beaten=none"
           },
           "hold_losses": [
             33.736095,
@@ -543,15 +545,15 @@
           ],
           "oracle_losses": [
             9.09978,
-            0.940276,
+            0.825796,
             0.220414,
             10.139293
           ],
           "static_mpc_losses": [
-            11.794885,
-            1.565999,
-            137.558998,
-            16.601277
+            11.957312,
+            1.445348,
+            114.621927,
+            15.239773
           ],
           "hold_full_losses": [
             31.120198,
@@ -561,15 +563,15 @@
           ],
           "oracle_full_losses": [
             8.397543,
-            0.84011,
+            0.737946,
             0.373064,
             8.819367
           ],
           "static_mpc_full_losses": [
-            10.885054,
-            1.399882,
-            119.044706,
-            14.70364
+            11.035515,
+            1.292008,
+            99.271756,
+            13.634618
           ],
           "hold_failed": [
             false,
@@ -586,11 +588,11 @@
           "hold_tripped_units": [],
           "hold_failed_units": [],
           "hold_mean_scored_loss": 87.818582,
-          "oracle_mean_scored_loss": 5.099941,
-          "static_mpc_mean_scored_loss": 41.88029,
+          "oracle_mean_scored_loss": 5.071321,
+          "static_mpc_mean_scored_loss": 35.81609,
           "hold_mean_loss": 77.018247,
-          "oracle_mean_loss": 4.607521,
-          "static_mpc_mean_loss": 36.508321,
+          "oracle_mean_loss": 4.58198,
+          "static_mpc_mean_loss": 31.308474,
           "hold_safe_pct": 100.0,
           "oracle_safe_pct": 100.0,
           "static_mpc_safe_pct": 100.0,
@@ -605,8 +607,8 @@
           "scores": {
             "hold": 0.0,
             "oracle": 100.0,
-            "static_mpc": 77.7581,
-            "omniplan": 51.569
+            "static_mpc": 80.6461,
+            "omniplan": 51.5647
           },
           "omniplan_losses": [
             28.231849,
@@ -1181,9 +1183,9 @@
         "n_raw_only_suites": 1,
         "hold_score": 0.0,
         "oracle_anchor": 100.0,
-        "oracle_eval_score": 91.67,
-        "static_mpc_score": 56.93,
-        "omniplan_score": 57.02,
+        "oracle_eval_score": 96.0,
+        "static_mpc_score": 71.05,
+        "omniplan_score": 55.15,
         "hold_safe_pct": 97.62,
         "oracle_safe_pct": 100.0,
         "static_mpc_safe_pct": 97.62,
@@ -1687,16 +1689,17 @@
           "steps": 720,
           "batch_sha256": "8d92c65545858ea5ea92359a7971f880acfd7ac955bd0b46baff5cabe9c43942",
           "batch_digest": "hflash-batch",
-          "tau_floor": 0.525437,
+          "tau_floor": 1.379727,
           "anchor_sources": [
             "exact_linear_now",
-            "hold",
-            "wired_exact_m20",
-            "exact_linear_damped"
+            "wired_volterra_heavy",
+            "wired_volterra_m20",
+            "wired_volterra_m3",
+            "wired_volterra_ultra"
           ],
           "anchor_audit": {
             "passed": false,
-            "detail": "n=16, tau_floor=0.5254, min_gap=0.0000, median_gap=5.2544, below_floor=4, hold_fail=0, hold_trip=0, oracle_beaten=none"
+            "detail": "n=16, tau_floor=1.3797, min_gap=0.0063, median_gap=13.7973, below_floor=2 [6,10], hold_fail=0, hold_trip=0, oracle_beaten=none"
           },
           "hold_losses": [
             5.228328,
@@ -1706,7 +1709,7 @@
             45.336091,
             31.082144,
             0.961979,
-            46.976802,
+            46.556497,
             288.919796,
             53.886518,
             10.311607,
@@ -1719,38 +1722,38 @@
           "oracle_losses": [
             0.087812,
             45.666852,
-            29.477755,
-            73.527827,
-            5.1214,
-            28.89515,
-            0.961979,
-            46.032654,
+            18.435737,
+            45.097491,
+            3.007001,
+            28.824022,
+            0.746543,
+            27.638546,
             53.342399,
-            42.059274,
-            10.311607,
-            26.668068,
-            38.011251,
-            50.536018,
-            17.926338,
-            9.054519
+            41.986625,
+            10.30527,
+            26.181248,
+            23.380485,
+            50.354918,
+            5.358708,
+            0.494687
           ],
           "static_mpc_losses": [
             0.148205,
-            46.776125,
-            115.239661,
-            129.813685,
-            10.477579,
-            30.923846,
-            222.967209,
-            60.957758,
-            118.786002,
-            49.499246,
-            14.310345,
-            103.755503,
-            39.488733,
-            57.565618,
-            203.263707,
-            10.211978
+            53.399077,
+            121.850167,
+            50.762571,
+            6.529542,
+            30.382975,
+            0.994573,
+            38.781641,
+            118.785704,
+            49.884602,
+            12.085195,
+            129.268984,
+            38.394681,
+            51.669093,
+            7.553706,
+            3.233769
           ],
           "hold_full_losses": [
             4.850778,
@@ -1760,7 +1763,7 @@
             43.833661,
             28.321407,
             0.91524,
-            45.01954,
+            44.616748,
             276.171525,
             51.343771,
             9.529222,
@@ -1773,38 +1776,38 @@
           "oracle_full_losses": [
             0.081479,
             43.827512,
-            26.44863,
-            65.460208,
-            5.071167,
-            26.328713,
-            0.91524,
-            44.114732,
+            16.541253,
+            40.149311,
+            3.033122,
+            26.263913,
+            0.710276,
+            26.487045,
             50.637149,
-            40.074357,
-            9.529222,
-            25.460704,
-            36.269068,
-            48.501546,
-            17.08105,
-            8.906722
+            40.005116,
+            9.523369,
+            25.008105,
+            22.308879,
+            48.327683,
+            5.106535,
+            0.706486
           ],
           "static_mpc_full_losses": [
             0.137531,
-            44.893094,
-            103.409193,
-            116.065878,
-            10.233929,
-            28.177226,
-            212.128549,
-            58.417956,
-            113.649096,
-            47.163409,
-            13.222441,
-            98.918351,
-            37.679162,
-            55.248031,
-            193.666639,
-            10.912827
+            51.249292,
+            109.326943,
+            45.19416,
+            6.428459,
+            27.68444,
+            0.946249,
+            37.165844,
+            113.648813,
+            47.530787,
+            11.167293,
+            123.22588,
+            36.636422,
+            49.589055,
+            7.197523,
+            4.045227
           ],
           "hold_failed": [
             false,
@@ -1844,12 +1847,12 @@
           ],
           "hold_tripped_units": [],
           "hold_failed_units": [],
-          "hold_mean_scored_loss": 55.056101,
-          "oracle_mean_scored_loss": 29.855056,
-          "static_mpc_mean_scored_loss": 75.886575,
-          "hold_mean_loss": 52.233709,
-          "oracle_mean_loss": 28.044219,
-          "static_mpc_mean_loss": 71.495207,
+          "hold_mean_scored_loss": 55.029832,
+          "oracle_mean_scored_loss": 23.806772,
+          "static_mpc_mean_scored_loss": 44.60778,
+          "hold_mean_loss": 52.208534,
+          "oracle_mean_loss": 22.419827,
+          "static_mpc_mean_loss": 41.94837,
           "hold_safe_pct": 100.0,
           "oracle_safe_pct": 100.0,
           "static_mpc_safe_pct": 100.0,
@@ -1875,9 +1878,9 @@
           ],
           "scores": {
             "hold": 0.0,
-            "oracle": 75.0,
-            "static_mpc": -6.5333,
-            "omniplan": 48.5641
+            "oracle": 88.5046,
+            "static_mpc": 34.4472,
+            "omniplan": 36.5337
           },
           "omniplan_losses": [
             0.579565,
@@ -1885,12 +1888,12 @@
             17.6301,
             63.757429,
             15.916089,
-            29.509107,
+            29.509113,
             3.530509,
             45.006778,
             113.966916,
             43.234383,
-            10.307992,
+            10.307987,
             34.199837,
             42.217526,
             54.780932,
@@ -1903,12 +1906,12 @@
             15.818659,
             56.763493,
             15.476048,
-            26.88826,
+            26.888265,
             3.35891,
             43.1316,
             108.24589,
             41.194346,
-            9.525901,
+            9.525896,
             32.643471,
             40.282711,
             52.575691,
@@ -1945,16 +1948,16 @@
           "steps": 720,
           "batch_sha256": "aaa3c8521d53646f95894083b352694931d82b8a8716a7f57fece70312a8e614",
           "batch_digest": "hflash-batch",
-          "tau_floor": 5.412955,
+          "tau_floor": 5.41928,
           "anchor_sources": [
             "exact_linear_now",
+            "wired_volterra_m3",
             "wired_exact_m20",
-            "hold",
-            "wired_exact_m2"
+            "wired_volterra_m20"
           ],
           "anchor_audit": {
-            "passed": false,
-            "detail": "n=8, tau_floor=5.4130, min_gap=0.0000, median_gap=54.1296, below_floor=1, hold_fail=0, hold_trip=0, oracle_beaten=none"
+            "passed": true,
+            "detail": "n=8, tau_floor=5.4193, min_gap=12.0268, median_gap=54.1928, below_floor=0, hold_fail=0, hold_trip=0, oracle_beaten=none"
           },
           "hold_losses": [
             36.936774,
@@ -1964,27 +1967,27 @@
             148.111771,
             15.300508,
             47.826617,
-            89.071764
+            87.227757
           ],
           "oracle_losses": [
             10.001271,
-            1.298677,
+            1.05127,
             0.112981,
-            11.009551,
-            3.957417,
-            15.300508,
-            16.338806,
+            10.890055,
+            1.790644,
+            3.27372,
+            16.331803,
             6.208539
           ],
           "static_mpc_losses": [
-            12.545097,
-            1.968357,
-            202.190223,
-            16.710766,
-            13.88637,
-            115.782487,
-            110.187852,
-            10.18662
+            12.968173,
+            2.8369,
+            91.686525,
+            29.72756,
+            15.927246,
+            7.765318,
+            20.843933,
+            23.190571
           ],
           "hold_full_losses": [
             35.408267,
@@ -1994,27 +1997,27 @@
             144.506674,
             13.600707,
             45.236069,
-            86.119105
+            84.387787
           ],
           "oracle_full_losses": [
             9.589183,
-            1.224847,
+            0.991577,
             0.202302,
-            10.240321,
-            3.821473,
-            13.600707,
-            15.45384,
+            10.129787,
+            1.777949,
+            2.910007,
+            15.447232,
             5.886627
           ],
           "static_mpc_full_losses": [
-            12.028595,
-            1.856849,
-            187.558358,
-            15.690482,
-            13.182537,
-            105.103279,
-            104.219441,
-            9.978824
+            12.434429,
+            2.675877,
+            85.188068,
+            27.784893,
+            15.166535,
+            6.902519,
+            19.714953,
+            22.131266
           ],
           "hold_failed": [
             false,
@@ -2038,12 +2041,12 @@
           ],
           "hold_tripped_units": [],
           "hold_failed_units": [],
-          "hold_mean_scored_loss": 82.200175,
-          "oracle_mean_scored_loss": 8.028469,
-          "static_mpc_mean_scored_loss": 60.432221,
-          "hold_mean_loss": 77.932525,
-          "oracle_mean_loss": 7.502412,
-          "static_mpc_mean_loss": 56.202295,
+          "hold_mean_scored_loss": 81.969674,
+          "oracle_mean_scored_loss": 6.207535,
+          "static_mpc_mean_scored_loss": 25.618278,
+          "hold_mean_loss": 77.71611,
+          "oracle_mean_loss": 5.866833,
+          "static_mpc_mean_loss": 23.999817,
           "hold_safe_pct": 100.0,
           "oracle_safe_pct": 100.0,
           "static_mpc_safe_pct": 100.0,
@@ -2061,32 +2064,32 @@
           ],
           "scores": {
             "hold": 0.0,
-            "oracle": 87.5,
-            "static_mpc": 34.6716,
-            "omniplan": 45.9369
+            "oracle": 100.0,
+            "static_mpc": 78.3991,
+            "omniplan": 46.7508
           },
           "omniplan_losses": [
             17.433111,
             7.399316,
-            23.822763,
-            12.098801,
+            23.892125,
+            12.08726,
             0.8709,
             33.220697,
             62.478729,
-            11.720392
+            11.784173
           ],
           "omniplan_full_losses": [
             16.713611,
             6.97819,
-            22.192731,
-            11.452698,
+            22.256989,
+            11.442022,
             0.890646,
             29.529589,
             59.100764,
-            11.163173
+            11.223056
           ],
-          "omniplan_mean_scored_loss": 21.130589,
-          "omniplan_mean_loss": 19.752675,
+          "omniplan_mean_scored_loss": 21.145789,
+          "omniplan_mean_loss": 19.766859,
           "omniplan_safe_pct": 100.0,
           "hold_pre32_in_band": [
             false,

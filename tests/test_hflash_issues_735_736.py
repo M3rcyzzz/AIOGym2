@@ -412,14 +412,14 @@ def test_736_exact_repro_unit11_720_steps_and_backward_parity() -> None:
         a0_one = ctl_one_def.act(observe(one, reset(one), 0, units="physical"))[0]
         ctl_batch_def.reset(b.public_spec(units="physical"))
         a0_batch_def = ctl_batch_def.act(observe(b, reset(b), 0, units="physical"))[11]
-        assert float(a0_one[0]) == pytest.approx(0.234569, abs=1e-5)
-        assert float(a0_batch_def[0]) == pytest.approx(-0.049000, abs=1e-5)
+        assert float(a0_one[0]) == pytest.approx(0.876742, abs=1e-5)
+        assert float(a0_batch_def[0]) == pytest.approx(0.228626, abs=1e-5)
 
         r_one_def = PublicRunner(units="physical").run([one], ctl_one_def, steps=720)
         r_batch_def = PublicRunner(units="physical").run([b], ctl_batch_def, steps=720)
-        assert float(r_one_def.unit_losses[0]) == pytest.approx(143.452542, abs=1e-4)
+        assert float(r_one_def.unit_losses[0]) == pytest.approx(129.268984, abs=1e-4)
         assert r_one_def.safe_pct == 100.0
-        assert float(r_batch_def.unit_losses[11]) == pytest.approx(38.348362, abs=1e-4)
+        assert float(r_batch_def.unit_losses[11]) == pytest.approx(33.362115, abs=1e-4)
         assert r_batch_def.safe_pct == 100.0
 
         # 2. New horizon_mode="per_unit" achieves exact unit-isolation invariance for unit 11!
@@ -436,13 +436,13 @@ def test_736_exact_repro_unit11_720_steps_and_backward_parity() -> None:
 
         r_batch_pu = PublicRunner(units="physical").run([b], ctl_batch_pu, steps=720)
         assert float(r_batch_pu.unit_losses[11]) == pytest.approx(float(r_one_def.unit_losses[0]), abs=1e-9)
-        assert float(r_batch_pu.unit_losses[11]) == pytest.approx(143.452542, abs=1e-4)
+        assert float(r_batch_pu.unit_losses[11]) == pytest.approx(129.268984, abs=1e-4)
         assert r_batch_pu.safe_pct == 100.0
 
         # Hold remains invariant across solo & batch
         r_hold_one = PublicRunner(units="physical").run([one], Hold(), steps=720)
         r_hold_batch = PublicRunner(units="physical").run([b], Hold(), steps=720)
-        assert float(r_hold_one.unit_losses[0]) == pytest.approx(39.225353, abs=1e-4)
+        assert float(r_hold_one.unit_losses[0]) == pytest.approx(39.847733, abs=1e-4)
         assert float(r_hold_batch.unit_losses[11]) == pytest.approx(float(r_hold_one.unit_losses[0]), abs=1e-9)
     finally:
         torch.set_num_threads(prev_threads)

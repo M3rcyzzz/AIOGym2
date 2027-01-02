@@ -920,7 +920,7 @@ def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
       - Case A (old `batch_sha256`, stored 53.01) -> 53.01, refs_match_current=False, historical_ref_mismatch=True
       - Case B (no `batch_sha256`, stored 53.01) -> 53.01 (never mutated), refs_match_current=False, historical_ref_mismatch=True
       - Case C (no `batch_sha256`, no stored bench_score) -> None (never synthesized), refs_match_current=False, historical_ref_mismatch=True
-      - Case D (current `batch_sha256`, current omniplan_losses) -> 57.02, refs_match_current=True, historical_ref_mismatch=False
+      - Case D (current `batch_sha256`, current omniplan_losses) -> 55.15, refs_match_current=True, historical_ref_mismatch=False
       - Case E (incomplete suite set or missing blind arm, even with stored 53.01) -> None
     """
     import copy
@@ -930,7 +930,7 @@ def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
     cur_refs = ts._load_dev_bench_refs()
     assert cur_refs is not None
     cur_refs_sha = hashlib.sha256(ts.DEV_BENCH_REFS_PATH.read_bytes()).hexdigest()
-    assert cur_refs_sha.startswith("8f63d4e226e3")
+    assert cur_refs_sha.startswith("887ef57aa37f")
 
     def _build_payload(refs_doc, mode_key, *, include_sha=True, loss_scale=1.0):
         mref = refs_doc["modes"][mode_key]
@@ -968,8 +968,8 @@ def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
     if old_refs is not None:
         old_with_sha = _build_payload(old_refs, "full_720", include_sha=True)
         old_no_sha = _build_payload(old_refs, "full_720", include_sha=False)
-        # Sanity check: blindly scoring old_no_sha against current refs would yield the buggy 49.04
-        assert ts._score_unit_losses_payload_stdlib(old_no_sha, mode="full_720", refs=cur_refs) == 49.04
+        # Sanity check: blindly scoring old_no_sha against current refs would yield the buggy 48.01
+        assert ts._score_unit_losses_payload_stdlib(old_no_sha, mode="full_720", refs=cur_refs) == 48.01
     else:
         old_no_sha = _build_payload(cur_refs, "full_720", include_sha=False, loss_scale=1.12)
         old_with_sha = copy.deepcopy(old_no_sha)
@@ -1007,12 +1007,12 @@ def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
         assert pt_c["refs_match_current"] is False
         assert pt_c["historical_ref_mismatch"] is True
 
-    # Case D: current batch_sha256 + current omniplan_losses -> recomputes exact 57.02
+    # Case D: current batch_sha256 + current omniplan_losses -> recomputes exact 55.15
     pt_d = ts._extract_eval_point({
         "step": 100, "mode": "full_720", "bench_score": 10.0, "safe_pct": 97.62, "unit_scored_losses": cur_with_sha,
     })
     assert pt_d is not None
-    assert pt_d["bench_score"] == 57.02
+    assert pt_d["bench_score"] == 55.15
     assert pt_d["refs_match_current"] is True
     assert pt_d["historical_ref_mismatch"] is False
     assert pt_d["bench_refs_sha256"] == cur_refs_sha

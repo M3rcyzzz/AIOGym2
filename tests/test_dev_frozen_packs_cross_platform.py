@@ -3,7 +3,7 @@
 Verifies:
   1. All 14 canonical frozen DEV packs (`screen_384` x 7 + `full_720` x 7) exist in
      `aio/m4/dev_packs/` with compact total size (< 1.5 MB), while `aio/m4/dev_bench_refs.json`
-     stays 100% bit-identical (`8f63d4e226e3...`).
+     stays 100% bit-identical (`887ef57aa37f...`).
   2. Every thawed pack (`build_dev_diag_batch(..., use_frozen_pack=True)`) matches
      `aio/m4/dev_bench_refs.json` `batch_sha256` 14/14 bit-for-bit, restores all
      `dev_diag_720` metadata keys (`dev_diag_suite`, `dev_diag_seed`, `unit_families`,
@@ -46,7 +46,7 @@ from aio.m4.dev_diag_720 import (
 from hflash.control.baselines import Hold
 from hflash.control.oracle import compute_batch_sha256
 
-EXPECTED_REFS_SHA256: str = "8f63d4e226e33106389fefbc51a257bbbc685107650a5935b5e9955a3214327e"
+EXPECTED_REFS_SHA256: str = "887ef57aa37f208c14da681e1e57593f15180a77aa5febc8e941b5956f801e4b"
 CANONICAL_MODES: tuple[tuple[str, int, float], ...] = (
     ("screen_384", 384, 0.5),
     ("full_720", 720, 1.0),
