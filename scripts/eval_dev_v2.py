@@ -83,6 +83,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--units", type=str, default="physical", choices=("physical", "normalized"),
         help="Public observation unit framing (default: physical)",
     )
+    ap.add_argument(
+        "--cuda-graph", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt-in CUDA-Graph step acceleration for M.6 / M.7-Deep controllers on CUDA (default: False)",
+    )
+    ap.add_argument(
+        "--bf16", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt-in BF16 shadow weights/autocast for M.6 / M.7-Deep controllers on CUDA (default: False)",
+    )
     # Granular optional overrides (default: canonical full / fast preset values)
     ap.add_argument("--legacy-steps", type=int, default=None, help="Override legacy DEV suite rollout horizon")
     ap.add_argument("--legacy-n-scale", type=float, default=None, help="Override legacy DEV suite unit scale")
@@ -116,25 +124,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         controller_type=args.controller_type,
         device=dev,
         units=args.units,
+        use_cuda_graph=bool(args.cuda_graph),
+        amp=bool(args.bf16),
     )
-    report = evaluate_dev_v2(
-        ctl,
-        controller_meta=meta,
-        mode="fast" if bool(args.fast) else "full",
-        only_new3=bool(args.only_new3),
-        device=dev,
-        units=args.units,
-        legacy_steps=args.legacy_steps,
-        legacy_n_scale=args.legacy_n_scale,
-        siso_steps=args.siso_steps,
-        siso_n_per_cat=args.siso_n_per_cat,
-        stitch_steps=args.stitch_steps,
-        stitch_n_loops=args.stitch_n_loops,
-        stitch_n_targets=args.stitch_n_targets,
-        inv_steps=args.inv_steps,
-        inv_n_units=args.inv_n_units,
-        inv_pre_steps=args.inv_pre_steps,
-    )
+    try:
+        report = evaluate_dev_v2(
+            ctl,
+            controller_meta=meta,
+            mode="fast" if bool(args.fast) else "full",
+            only_new3=bool(args.only_new3),
+            device=dev,
+            units=args.units,
+            legacy_steps=args.legacy_steps,
+            legacy_n_scale=args.legacy_n_scale,
+            siso_steps=args.siso_steps,
+            siso_n_per_cat=args.siso_n_per_cat,
+            stitch_steps=args.stitch_steps,
+            stitch_n_loops=args.stitch_n_loops,
+            stitch_n_targets=args.stitch_n_targets,
+            inv_steps=args.inv_steps,
+            inv_n_units=args.inv_n_units,
+            inv_pre_steps=args.inv_pre_steps,
+        )
+    finally:
+        rel_fn = getattr(ctl, "release_cuda_graphs", None)
+        if callable(rel_fn):
+            rel_fn()
     if args.json_out:
         out_p = Path(args.json_out).expanduser()
         out_p.parent.mkdir(parents=True, exist_ok=True)

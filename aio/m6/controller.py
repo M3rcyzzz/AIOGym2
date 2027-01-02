@@ -219,6 +219,10 @@ class AIOM6PublicController:
         paired: Optional[bool] = None,
         compact_ms: bool = True,
         delegate_unknown_dir_to_hold: bool = False,
+        amp: bool = False,
+        use_cuda_graph: bool = False,
+        cuda_graph_max_cache: Optional[int] = None,
+        cuda_graph_backend: Optional[str] = None,
         checkpoint_meta: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not isinstance(policy, M6Policy):
@@ -233,20 +237,100 @@ class AIOM6PublicController:
         self.stay, self.paired_override = bool(stay), paired
         self.compact_ms: bool = bool(compact_ms)
         self.delegate_unknown_dir_to_hold: bool = bool(delegate_unknown_dir_to_hold)
+        self.amp: bool = bool(amp) and self.device.type == "cuda"
+        self.use_cuda_graph: bool = bool(use_cuda_graph)
+        self._cuda_graph_max_cache: Optional[int] = (
+            max(1, int(cuda_graph_max_cache)) if cuda_graph_max_cache is not None else None
+        )
+        self._cuda_graph_backend: Optional[str] = (
+            str(cuda_graph_backend) if cuda_graph_backend is not None else None
+        )
+        self._cg_stepper: Optional[Any] = None
+        self._cg_step_active: bool = False
+        self._cg_failed_shapes: set[tuple[int, int, int]] = set()
         self.checkpoint_meta: dict[str, Any] = dict(checkpoint_meta) if checkpoint_meta is not None else {}
         self._spec: Optional[PublicSpec] = None
+        self._init_cuda_graph_stepper()
         self._clear_state()
+
+    def _init_cuda_graph_stepper(self) -> None:
+        """Optionally initialize a zero-sync CUDA-Graph stepper for GPU batched eval (auto-fallback to eager)."""
+        self._cg_stepper = None
+        if not self.use_cuda_graph:
+            return
+        is_cuda_ready = self.device.type == "cuda" and torch.cuda.is_available()
+        if (not is_cuda_ready) and (self._cuda_graph_backend is None):
+            return
+        is_m7_deep = _is_m7_deep_policy(self.policy)
+        is_m6_gapless = (
+            (not is_m7_deep)
+            and getattr(self.cfg, "edge_pipe_mode", "gapless") == "gapless"
+            and getattr(self.policy, "edge_pipe_bridge", None) is None
+        )
+        if not (is_m7_deep or is_m6_gapless):
+            return
+        try:
+            from aio.m6.step_fastpath import CUDAGraphM6Stepper, CUDAGraphM7DeepStepper
+
+            ac_dt: Optional[torch.dtype] = torch.bfloat16 if (self.amp and is_cuda_ready) else None
+
+            if self._cuda_graph_max_cache is not None:
+                cache_sz = self._cuda_graph_max_cache
+            elif is_cuda_ready:
+                try:
+                    gpu_gib = float(torch.cuda.get_device_properties(self.device).total_memory) / float(1024**3)
+                except Exception:
+                    gpu_gib = 16.0
+                cache_sz = (1 if gpu_gib <= 24.0 else 4) if is_m7_deep else (2 if gpu_gib <= 24.0 else 6)
+            else:
+                cache_sz = 2
+
+            eff_backend: Any = self._cuda_graph_backend if self._cuda_graph_backend is not None else "auto"
+            if is_m7_deep:
+                self._cg_stepper = CUDAGraphM7DeepStepper(
+                    self.policy,  # type: ignore[arg-type]
+                    max_cache_size=cache_sz,
+                    backend=eff_backend,
+                    autocast_dtype=ac_dt,
+                )
+            else:
+                self._cg_stepper = CUDAGraphM6Stepper(
+                    self.policy,
+                    max_cache_size=cache_sz,
+                    backend=eff_backend,
+                    autocast_dtype=ac_dt,
+                )
+        except Exception:
+            self._cg_stepper = None
+
+    def release_cuda_graphs(self) -> None:
+        """Release cached CUDA graphs cleanly (e.g. after training-loop DEV eval)."""
+        had_cuda_res = (self._cg_stepper is not None) and self.device.type == "cuda"
+        if self._cg_stepper is not None:
+            self._cg_stepper.invalidate_cache()
+            self._cg_stepper = None
+        self._m6_state = None
+        self._cg_step_active = False
+        self._cg_failed_shapes.clear()
+        if had_cuda_res and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @classmethod
     def from_checkpoint(
         cls, path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
-        compact_ms: bool = True, delegate_unknown_dir_to_hold: bool = False, weights_only: bool = True,
+        compact_ms: bool = True, delegate_unknown_dir_to_hold: bool = False,
+        amp: bool = False, use_cuda_graph: bool = False,
+        cuda_graph_max_cache: Optional[int] = None, cuda_graph_backend: Optional[str] = None,
+        weights_only: bool = True,
     ) -> "AIOM6PublicController":
         pol, meta = load_m6_or_m7_deep_checkpoint(path, device=device, weights_only=weights_only)
         return cls(
             pol, device=device, units=units, stay=stay, paired=paired,
-            compact_ms=compact_ms, delegate_unknown_dir_to_hold=delegate_unknown_dir_to_hold, checkpoint_meta=meta,
+            compact_ms=compact_ms, delegate_unknown_dir_to_hold=delegate_unknown_dir_to_hold,
+            amp=amp, use_cuda_graph=use_cuda_graph,
+            cuda_graph_max_cache=cuda_graph_max_cache, cuda_graph_backend=cuda_graph_backend,
+            checkpoint_meta=meta,
         )
 
     def _clear_state(self) -> None:
@@ -255,7 +339,10 @@ class AIOM6PublicController:
         self._m6_state: Optional[M6State] = None
         self._unit_needs_init: Optional[torch.Tensor] = None
         self._episode_compact_ms: Optional[bool] = None
+        self._cg_step_active = False
         self.last_raw_action: Optional[torch.Tensor] = None
+        if self._cg_stepper is not None:
+            self._cg_stepper.reset()
         self._cov_unit_active: Optional[torch.Tensor] = None
         self._cov_unit_taken: Optional[torch.Tensor] = None
         self._cov_unit_known: Optional[torch.Tensor] = None
@@ -469,6 +556,7 @@ class AIOM6PublicController:
 
     def _prepare_and_step(self, obs: Obs) -> tuple[bool, torch.device, torch.dtype, dict[str, Any], M6ObsTracker, torch.Tensor, torch.Tensor]:
         unbatched, b, c, m, out_dev, out_dt = _obs_shape(obs)
+        rst: Optional[torch.Tensor] = None
         if self._batch_shape != (b, c, m):
             self._clear_state()
             self._batch_shape = (b, c, m)
@@ -476,7 +564,7 @@ class AIOM6PublicController:
             rst = self._unit_needs_init
             if self._obs_tracker is not None:
                 self._obs_tracker = self._obs_tracker.reset_rows(rst)
-            if self._m6_state is not None:
+            if self._cg_stepper is None and self._m6_state is not None:
                 if hasattr(self._m6_state, "reset_rows"):
                     self._m6_state = self._m6_state.reset_rows(rst)
                 else:
@@ -503,15 +591,45 @@ class AIOM6PublicController:
         )
         if self._episode_compact_ms is None:
             self._episode_compact_ms = self._resolve_episode_compact_ms(obs_in, is_paired, dual_mv)
+
+        out: Optional[dict[str, Any]] = None
+        self._cg_step_active = False
+        if self._cg_stepper is not None and (b, c, m) not in self._cg_failed_shapes:
+            try:
+                out = self._cg_stepper.step(
+                    cv_f, mv_f, prior, cm, mm, s_sign, dual_mv,
+                    state=self._m6_state,
+                    compact_ms=self._episode_compact_ms,
+                    reset_mask=(rst if self._m6_state is not None else None),
+                    return_state=True,
+                    clone_outputs=False,
+                )
+                self._cg_step_active = True
+            except Exception:
+                # Auto-fallback to eager on non-CUDA-graph shapes or capture OOM (remember failing shape)
+                self._cg_failed_shapes.add((b, c, m))
+                self._cg_stepper.invalidate_cache()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if rst is not None and self._m6_state is not None:
+                    if hasattr(self._m6_state, "reset_rows"):
+                        self._m6_state = self._m6_state.reset_rows(rst)
+                    else:
+                        self._m6_state = M6Policy.reset_state_rows(self._m6_state, rst)
+                out = None
+
+        if out is None:
+            with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+                out = self.policy.step(
+                    cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state,
+                    inplace_state=True,
+                    compact_ms=self._episode_compact_ms,
+                )
         return (
             unbatched,
             out_dev,
             out_dt,
-            self.policy.step(
-                cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state,
-                inplace_state=True,
-                compact_ms=self._episode_compact_ms,
-            ),
+            out,
             next_tr,
             mm,
             dir_known_b,
@@ -609,7 +727,8 @@ class AIOM6PublicController:
                 self._obs_tracker = next_tr.with_prev_act(clipped_req, prev_du_req_box=du_req_box)
             else:
                 self._obs_tracker = next_tr.with_prev_act(clipped_req)
-        self._m6_state = out["state"].detach()
+        # Preserve live stepper state view identity (already detached) for zero-copy per-tick graph replay!
+        self._m6_state = out["state"] if self._cg_step_active else out["state"].detach()
         self.last_raw_action = (a_auth[0] if unbatched else a_auth).detach().to(device=out_dev, dtype=out_dt)
         return (out_action[0] if unbatched else out_action).to(device=out_dev, dtype=out_dt)
 
@@ -633,7 +752,8 @@ class AIOM6PublicController:
             self._obs_tracker = next_tr.with_prev_act(clipped_ext, prev_du_req_box=du_req_box)
         else:
             self._obs_tracker = next_tr.with_prev_act(clipped_ext)
-        self._m6_state, self.last_raw_action = out["state"].detach(), None
+        self._m6_state = out["state"] if self._cg_step_active else out["state"].detach()
+        self.last_raw_action = None
 
 
 # ==============================================================================

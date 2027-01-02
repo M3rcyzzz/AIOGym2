@@ -4837,6 +4837,8 @@ class RLOOV2Trainer:
             n_scale=n_scale_e,
             device=self.device,
             eval_mode=mode_e,
+            use_cuda_graph=(self.device.type == "cuda"),
+            amp=False,
         )
         t_eval_s = time.perf_counter() - t0
         full_rep = res.pop("report", None)

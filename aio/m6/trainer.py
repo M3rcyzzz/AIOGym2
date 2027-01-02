@@ -15,7 +15,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 import copy
 from dataclasses import asdict, dataclass
-import io, json, math, random, time, warnings
+import inspect, io, json, math, random, time, warnings
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
@@ -41,7 +41,12 @@ from aio.m6.curriculum_defs import (
     SearchBatchPrefetcher, SearchDistillConfig, SearchTicket, build_batch_for_search_ticket,
     compute_art3_identifiable_mask, compute_obs_clean_mask, compute_outer_pi_sp_mask, sample_search_ticket,
 )
-from aio.m6.controller import AIOM6PublicController, _policy_arch_version, _policy_model_name
+from aio.m6.controller import (
+    AIOM6PublicController,
+    _policy_arch_version,
+    _policy_model_name,
+    load_m6_or_m7_deep_checkpoint,
+)
 from aio.m6.edge_pipe_v2 import (
     VALID_EDGE_PRIOR_MODES,
     _SOFTMAX_SINK_INIT_PRIOR,
@@ -104,6 +109,7 @@ from aio.m6.shape_bucket import (
     ShapeBucketSpec,
     pad_m2_inputs,
     pad_m6_seq_inputs,
+    pad_m6_state,
     pad_m6_step_inputs,
     resolve_shape_bucket,
     unpad_m2_outputs,
@@ -114,6 +120,7 @@ from aio.m6.shape_bucket import (
 )
 from aio.m6.step_fastpath import (
     CUDAGraphM6Stepper,
+    CUDAGraphM7DeepStepper,
     PreallocatedRolloutFrameBuffer,
     ZeroSyncAIOM2Stepper,
 )
@@ -1535,21 +1542,41 @@ def _step_cost(out_step: Any, dev: torch.device, extra_dead: Optional[torch.Tens
 def run_m6_dev_eval(
     ema_policy: M6Policy, *, suites: Sequence[str] = DEV_DIAG_SUITE_ORDER, steps: int = 384,
     n_scale: float = 0.5, device: Union[str, torch.device] = "cpu", eval_mode: Literal["screen", "full_720"] = "screen",
+    use_cuda_graph: Optional[bool] = None, amp: Optional[bool] = None, cuda_graph_max_cache: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Evaluate EMA `M6Policy` wrapped in `AIOM6PublicController` on isolated Pure-DEV suites."""
+    """Evaluate EMA `M6Policy` / `M7DeepPolicy` wrapped in `AIOM6PublicController` on isolated Pure-DEV suites."""
     dev_obj = torch.device(device)
     dev_str = str(dev_obj) if dev_obj.type in ("cpu", "cuda", "mps") else "cpu"
-    ctl = AIOM6PublicController(ema_policy.eval(), device=dev_str, units="physical")
-    report = run_dev_720_diagnostic(
-        ctl,
-        controller_meta={
-            "name": _policy_model_name(ema_policy),
-            "class": type(ctl).__name__,
-            "arch": _policy_arch_version(ema_policy),
-            "privileged": False,
-        },
-        suites=list(suites), steps=int(steps), n_scale=float(n_scale), device=dev_str, units="physical", calm=False,
-    )
+    eff_use_cg = (dev_obj.type == "cuda" and torch.cuda.is_available()) if use_cuda_graph is None else bool(use_cuda_graph)
+    eff_amp = (False if amp is None else bool(amp)) and (dev_obj.type == "cuda" and torch.cuda.is_available())
+    ctl_kw: dict[str, Any] = {"device": dev_str, "units": "physical"}
+    if eff_use_cg or eff_amp or cuda_graph_max_cache is not None:
+        try:
+            sig = inspect.signature(AIOM6PublicController.__init__)
+            if "use_cuda_graph" in sig.parameters:
+                ctl_kw["use_cuda_graph"] = eff_use_cg
+            if "amp" in sig.parameters:
+                ctl_kw["amp"] = eff_amp
+            if cuda_graph_max_cache is not None and "cuda_graph_max_cache" in sig.parameters:
+                ctl_kw["cuda_graph_max_cache"] = int(cuda_graph_max_cache)
+        except (TypeError, ValueError):
+            pass
+    ctl = AIOM6PublicController(ema_policy.eval(), **ctl_kw)
+    try:
+        report = run_dev_720_diagnostic(
+            ctl,
+            controller_meta={
+                "name": _policy_model_name(ema_policy),
+                "class": type(ctl).__name__,
+                "arch": _policy_arch_version(ema_policy),
+                "privileged": False,
+            },
+            suites=list(suites), steps=int(steps), n_scale=float(n_scale), device=dev_str, units="physical", calm=False,
+        )
+    finally:
+        rel_fn = getattr(ctl, "release_cuda_graphs", None)
+        if callable(rel_fn):
+            rel_fn()
     sl, sib, ssf = {}, {}, {}
 
     def _fw(e: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1744,7 +1771,7 @@ class _RolloutPolicyStepProxy:
 
 
 class _RolloutPolicyStepper:
-    """Unified M.6 single-tick rollout stepper: `CUDAGraphM6Stepper` + optional static bucketing + graceful fallback."""
+    """Unified M.6 / M.7-Deep single-tick rollout stepper: CUDA-Graph + autocast BF16 + optional bucketing + fallback."""
 
     def __init__(
         self,
@@ -1752,23 +1779,61 @@ class _RolloutPolicyStepper:
         *,
         cuda_graph_rollout: bool = False,
         shape_bucketing: bool = False,
-        max_cache_size: int = 12,
+        use_bf16: bool = False,
+        max_cache_size: Optional[int] = None,
+        graph_pool: Optional[Any] = None,
+        backend: str = "auto",
     ) -> None:
         self.policy = policy
+        self._is_m7_deep = isinstance(policy, M7DeepPolicy)
         self._is_m6_gapless = (
             isinstance(policy, M6Policy)
-            and (not isinstance(policy, M7DeepPolicy))
+            and (not self._is_m7_deep)
             and getattr(policy.cfg, "edge_pipe_mode", "gapless") == "gapless"
+            and (getattr(policy, "edge_pipe_bridge", None) is None)
         )
-        self.use_cuda_graph = bool(cuda_graph_rollout) and self._is_m6_gapless
-        self.shape_bucketing = bool(shape_bucketing) and self._is_m6_gapless
-        self._cg_stepper: Optional[CUDAGraphM6Stepper] = (
-            CUDAGraphM6Stepper(policy, max_cache_size=int(max_cache_size), backend="auto")
-            if self.use_cuda_graph and isinstance(policy, M6Policy)
-            else None
-        )
+        self._fastpath_ok = self._is_m6_gapless or self._is_m7_deep
+        self.use_cuda_graph = bool(cuda_graph_rollout) and self._fastpath_ok
+        self.shape_bucketing = bool(shape_bucketing) and self._fastpath_ok
+        try:
+            pol_dev = next(policy.parameters()).device
+        except StopIteration:
+            pol_dev = torch.device("cpu")
+        self._device = pol_dev
+        self.use_bf16 = bool(use_bf16) and pol_dev.type == "cuda"
+        self._cg_stepper: Optional[Union[CUDAGraphM6Stepper, CUDAGraphM7DeepStepper]] = None
+        if self.use_cuda_graph and isinstance(policy, M6Policy):
+            if max_cache_size is not None:
+                eff_cache = max(1, int(max_cache_size))
+            elif pol_dev.type == "cuda" and torch.cuda.is_available():
+                try:
+                    gpu_gib = float(torch.cuda.get_device_properties(pol_dev).total_memory) / float(1024**3)
+                except Exception:
+                    gpu_gib = 16.0
+                eff_cache = (2 if gpu_gib <= 24.0 else 4) if self._is_m7_deep else (4 if gpu_gib <= 24.0 else 12)
+            else:
+                eff_cache = 4 if self._is_m7_deep else 12
+
+            ac_dt: Optional[torch.dtype] = torch.bfloat16 if self.use_bf16 else None
+            if self._is_m7_deep:
+                assert isinstance(policy, M7DeepPolicy)
+                self._cg_stepper = CUDAGraphM7DeepStepper(
+                    policy,
+                    max_cache_size=eff_cache,
+                    backend=backend,  # type: ignore[arg-type]
+                    autocast_dtype=ac_dt,
+                    graph_pool=graph_pool,
+                )
+            else:
+                self._cg_stepper = CUDAGraphM6Stepper(
+                    policy,
+                    max_cache_size=eff_cache,
+                    backend=backend,  # type: ignore[arg-type]
+                    autocast_dtype=ac_dt,
+                    graph_pool=graph_pool,
+                )
         self._pool: Optional[BucketScratchPool] = BucketScratchPool() if self.shape_bucketing else None
-        self._state: Optional[M6State] = None
+        self._state: Optional[Any] = None
         self._last_spec: Optional[ShapeBucketSpec] = None
         self._last_compact_ms: bool = False
 
@@ -1801,7 +1866,7 @@ class _RolloutPolicyStepper:
         s_sign: torch.Tensor,
         dual_mv: torch.Tensor,
         *,
-        state: Optional[M6State] = None,
+        state: Optional[Any] = None,
         compact_ms: bool = False,
         clone_outputs: bool = False,
     ) -> dict[str, Any]:
@@ -1820,6 +1885,14 @@ class _RolloutPolicyStepper:
             )
             spec: Optional[ShapeBucketSpec] = padded.spec
             args = padded.as_args()
+            if (
+                spec is not None
+                and (not spec.is_exact)
+                and self._state is not None
+                and int(self._state.gru_h.shape[0]) == spec.orig_b
+                and int(self._state.gru_h.shape[1]) != (spec.bucket_cv + (spec.bucket_mv if compact_ms else 2 * spec.bucket_mv))
+            ):
+                self._state = pad_m6_state(self._state, spec, compact_ms=bool(compact_ms))
         else:
             spec = None
             args = (cv_feat, mv_feat, pair_prior, cv_mask, mv_mask, s_sign, dual_mv)
@@ -1845,11 +1918,11 @@ class _RolloutPolicyStepper:
         return out
 
     @torch.no_grad()
-    def export_unpadded_state(self) -> Optional[M6State]:
+    def export_unpadded_state(self) -> Optional[Any]:
         if self._state is None:
             return None
         if self._cg_stepper is not None:
-            st: Optional[M6State] = self._cg_stepper.export_state(clone=True)
+            st: Optional[Any] = self._cg_stepper.export_state(clone=True)
         else:
             st = self._state
         if st is not None and self._last_spec is not None and not self._last_spec.is_exact:
@@ -2042,6 +2115,8 @@ class M6Trainer:
         self._forward_seq_fn: Callable[..., dict[str, Any]] = self.policy.forward_seq
         self._stu_rollout_stepper: Optional[_RolloutPolicyStepper] = None
         self._ema_rollout_stepper: Optional[_RolloutPolicyStepper] = None
+        self._fref_rollout_stepper: Optional[_RolloutPolicyStepper] = None
+        self._rollout_graph_pool: Optional[Any] = None
         self._m2_rollout_stepper: Optional[ZeroSyncAIOM2Stepper] = None
         self._m2_step_scratch_pool: BucketScratchPool = BucketScratchPool()
         self._cont_prefetcher: Optional[_ContinuousScalePrefetcher] = None
@@ -2102,7 +2177,7 @@ class M6Trainer:
             fref_path = Path(str(cfg.phase1_frozen_ref_ckpt)).expanduser()
             if not fref_path.is_file():
                 raise FileNotFoundError(f"phase1_frozen_ref_ckpt not found: {fref_path}")
-            fref_net, _ = load_deploy_checkpoint(fref_path, device=self.device)
+            fref_net, _ = load_m6_or_m7_deep_checkpoint(fref_path, device=self.device)
             if (
                 fref_net.cfg.obs_version != self.m6_cfg.obs_version
                 or fref_net.cfg.action_space != self.m6_cfg.action_space
@@ -2274,12 +2349,25 @@ class M6Trainer:
             except Exception:
                 pass
 
+    def _get_rollout_graph_pool(self) -> Optional[Any]:
+        if (
+            self._rollout_graph_pool is None
+            and bool(self.cfg.cuda_graph_rollout)
+            and self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and hasattr(torch.cuda, "graph_pool_handle")
+        ):
+            self._rollout_graph_pool = torch.cuda.graph_pool_handle()
+        return self._rollout_graph_pool
+
     def _get_policy_rollout_stepper(self) -> _RolloutPolicyStepper:
         if self._stu_rollout_stepper is None:
             self._stu_rollout_stepper = _RolloutPolicyStepper(
                 self.policy,
                 cuda_graph_rollout=bool(self.cfg.cuda_graph_rollout),
                 shape_bucketing=bool(self.cfg.shape_bucketing),
+                use_bf16=self.use_bf16,
+                graph_pool=self._get_rollout_graph_pool(),
             )
         return self._stu_rollout_stepper
 
@@ -2289,8 +2377,23 @@ class M6Trainer:
                 self.ema_policy,
                 cuda_graph_rollout=bool(self.cfg.cuda_graph_rollout),
                 shape_bucketing=bool(self.cfg.shape_bucketing),
+                use_bf16=self.use_bf16,
+                graph_pool=self._get_rollout_graph_pool(),
             )
         return self._ema_rollout_stepper
+
+    def _get_fref_rollout_stepper(self) -> Optional[_RolloutPolicyStepper]:
+        if self.phase1_frozen_ref_net is None:
+            return None
+        if self._fref_rollout_stepper is None:
+            self._fref_rollout_stepper = _RolloutPolicyStepper(
+                self.phase1_frozen_ref_net,
+                cuda_graph_rollout=bool(self.cfg.cuda_graph_rollout),
+                shape_bucketing=bool(self.cfg.shape_bucketing),
+                use_bf16=self.use_bf16,
+                graph_pool=self._get_rollout_graph_pool(),
+            )
+        return self._fref_rollout_stepper
 
     def _get_m2_rollout_stepper(self) -> Optional[ZeroSyncAIOM2Stepper]:
         if self.phase1_teacher_net is None or not isinstance(self.phase1_teacher_net, AIOM2Net):
@@ -2306,6 +2409,8 @@ class M6Trainer:
             self._stu_rollout_stepper.invalidate()
         if self._ema_rollout_stepper is not None:
             self._ema_rollout_stepper.invalidate()
+        if self._fref_rollout_stepper is not None:
+            self._fref_rollout_stepper.invalidate()
         if self._m2_rollout_stepper is not None:
             self._m2_rollout_stepper.reset()
         self._m2_step_scratch_pool.clear()
@@ -2824,7 +2929,12 @@ class M6Trainer:
             stu_stepper.reset_episode()
             pol_for_rollout: Any = stu_stepper.as_policy_proxy()
             if step_use_fref:
-                ema_for_rollout = self.phase1_frozen_ref_net
+                fref_stepper = self._get_fref_rollout_stepper()
+                if fref_stepper is not None:
+                    fref_stepper.reset_episode()
+                    ema_for_rollout = fref_stepper.as_policy_proxy()
+                else:
+                    ema_for_rollout = self.phase1_frozen_ref_net
             elif not use_omni:
                 ema_stepper = self._get_ema_rollout_stepper()
                 ema_stepper.reset_episode()
@@ -3641,7 +3751,12 @@ class M6Trainer:
             stu_stepper_leg.reset_episode()
             pol_step_obj: Any = stu_stepper_leg.as_policy_proxy()
             if step_use_fref:
-                ema_step_obj: Any = self.phase1_frozen_ref_net
+                fref_stepper_leg = self._get_fref_rollout_stepper()
+                if fref_stepper_leg is not None:
+                    fref_stepper_leg.reset_episode()
+                    ema_step_obj: Any = fref_stepper_leg.as_policy_proxy()
+                else:
+                    ema_step_obj = self.phase1_frozen_ref_net
             elif not use_omni:
                 ema_stepper_leg = self._get_ema_rollout_stepper()
                 ema_stepper_leg.reset_episode()
@@ -7017,7 +7132,16 @@ class M6Trainer:
         n_scale_e = float(cfg.full_eval_n_scale) if full_720 else float(cfg.eval_n_scale)
 
         t0 = time.perf_counter()
-        res = run_m6_dev_eval(self.ema_policy, suites=cfg.eval_suites, steps=steps_e, n_scale=n_scale_e, device=self.device, eval_mode=mode_e)
+        res = run_m6_dev_eval(
+            self.ema_policy,
+            suites=cfg.eval_suites,
+            steps=steps_e,
+            n_scale=n_scale_e,
+            device=self.device,
+            eval_mode=mode_e,
+            use_cuda_graph=(self.device.type == "cuda"),
+            amp=False,
+        )
         t_eval_s = time.perf_counter() - t0
         full_rep, split_sum = res.pop("report", None), res.pop("hold_window_split", None)
         split_line = format_hold_window_split_line(split_sum, prefix=f"[m6 step {completed_step}] ") if (full_720 and isinstance(split_sum, Mapping)) else None
