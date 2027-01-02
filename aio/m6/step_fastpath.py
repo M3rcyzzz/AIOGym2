@@ -61,7 +61,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import gc
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, Union
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -444,6 +446,89 @@ class TensorCursorRingBridge:
 # ==============================================================================
 # 2. CUDA Graph Capture Helper & Static Bucket Entry (`CompiledStepCache`)
 # ==============================================================================
+_ACTIVE_CAPTURE_STREAMS: dict[int, set[int]] = {}
+_CAPTURE_STREAM_PROBE_LIMIT: int = 64
+
+
+def _release_capture_stream_id(dev_idx: int, stream_id: int) -> None:
+    active = _ACTIVE_CAPTURE_STREAMS.get(dev_idx)
+    if active is not None:
+        active.discard(stream_id)
+
+
+def _acquire_capture_stream(
+    device: torch.device,
+    cuda_api: Optional[Any],
+) -> tuple[Any, Optional[int], Optional[int]]:
+    """Acquire a private CUDA capture stream not currently pinned by any other live `CUDAGraph`.
+
+    PyTorch's `CUDAGraph::~CUDAGraph()` (`reset()`) unconditionally frees the per-stream 32 MiB
+    cuBLAS workspace of its capture stream without refcounting sibling live graphs captured on
+    the same `cudaStream_t`. Because `torch.cuda.Stream()` cycles through a fixed 32-stream ring,
+    naive allocation wraps around after 32 captures and causes evicting an older graph to free
+    another live graph's cuBLAS workspace (`CUDA_ERROR_ILLEGAL_ADDRESS` after the next
+    `torch.cuda.empty_cache()`, including inside `torch.cuda.graph.__enter__`).
+    """
+    if cuda_api is not None:
+        return cuda_api.Stream(device=device), None, None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    active = _ACTIVE_CAPTURE_STREAMS.setdefault(dev_idx, set())
+    for attempt in range(2):
+        for _ in range(_CAPTURE_STREAM_PROBE_LIMIT):
+            stream = torch.cuda.Stream(device=device)
+            sid = int(stream.cuda_stream)
+            if sid not in active:
+                return stream, dev_idx, sid
+        if attempt == 0:
+            gc.collect()
+    raise RuntimeError(
+        f"All CUDA capture streams on cuda:{dev_idx} are currently pinned by live CUDA graphs "
+        f"({len(active)} active); refusing to reuse a live capture stream to prevent cuBLAS workspace UAF."
+    )
+
+
+def _sync_before_graph_release(
+    entries: Sequence[Any],
+    device: Optional[torch.device],
+    cuda_api: Optional[Any],
+) -> None:
+    """Synchronize GPU before destroying cached `CUDAGraph`s so in-flight replays never hit released pool memory."""
+    if not any(getattr(e, "cuda_graph", None) is not None for e in entries):
+        return
+    api = torch.cuda if cuda_api is None else cuda_api
+    if not hasattr(api, "synchronize"):
+        return
+    if cuda_api is None:
+        if not torch.cuda.is_available():
+            return
+        dev = device
+        if dev is None:
+            for e in entries:
+                if getattr(e, "cuda_graph", None) is not None and getattr(e, "device", None) is not None:
+                    dev = e.device
+                    break
+        if dev is not None and dev.type == "cuda":
+            api.synchronize(dev)
+    else:
+        api.synchronize(device)
+
+
+def _release_bucket_graphs(
+    entries: Sequence[Any],
+    device: Optional[torch.device],
+    cuda_api: Optional[Any],
+) -> None:
+    """Synchronize GPU and deterministically reset/release cached `CUDAGraph`s before dropping bucket refs."""
+    _sync_before_graph_release(entries, device, cuda_api)
+    for entry in entries:
+        graph = getattr(entry, "cuda_graph", None)
+        if graph is None:
+            continue
+        if hasattr(graph, "reset"):
+            graph.reset()
+        entry.cuda_graph = None
+
+
 def capture_cuda_graph_step(
     step_fn: Callable[[], None],
     bridge: TensorCursorRingBridge,
@@ -456,12 +541,18 @@ def capture_cuda_graph_step(
     """Capture a single-tick static step into a `torch.cuda.CUDAGraph` on a private side stream.
 
     Protocol (PyTorch CUDA-Graph best practice):
-      1. Wait on `current_stream` from a fresh private `side_stream`.
-      2. Run `warmup_steps` (default 3) ticks on `side_stream` so cuBLAS/cuDNN workspaces and
-         allocators initialize on the private stream.
-      3. Synchronize `current_stream` with `side_stream` and reset `bridge` to clean tick-0 state.
-      4. Capture 1 tick inside `cuda_api.graph(graph, pool=pool, stream=side_stream)`.
-      5. Synchronize `current_stream` with `side_stream` and reset `bridge` again so the first
+      1. Disable global autocast weight caching (`torch.set_autocast_cache_enabled(False)`) for
+         warmup and capture so FP32->BF16 weight casts never bake dangling pointers to default-
+         allocator autocast-cache buffers (which `torch.clear_autocast_cache()` frees when an
+         outer `torch.amp.autocast` exits, causing `cudaErrorIllegalAddress` and stale weights).
+      2. Acquire a private `side_stream` whose underlying `cudaStream_t` is not pinned by any
+         other live `CUDAGraph` (preventing PyTorch's `~CUDAGraph()` cuBLAS-workspace UAF on
+         32-stream ring wraparound or shared capture streams).
+      3. Wait on `current_stream` and run `warmup_steps` (default 3) ticks on `side_stream` so
+         cuBLAS/cuDNN workspaces and allocators initialize on the private stream.
+      4. Synchronize `current_stream` with `side_stream` and reset `bridge` to clean tick-0 state.
+      5. Capture 1 tick inside `cuda_api.graph(graph, pool=pool, stream=side_stream)`.
+      6. Synchronize `current_stream` with `side_stream` and reset `bridge` again so the first
          live `graph.replay()` starts from pristine tick-0 state.
 
     `cuda_api` defaults to `torch.cuda` and may be injected for deterministic mock testing on
@@ -470,25 +561,35 @@ def capture_cuda_graph_step(
     api = torch.cuda if cuda_api is None else cuda_api
     n_warm = max(1, int(warmup_steps))
     cur_stream = api.current_stream(device)
-    side_stream = api.Stream(device=device)
+    side_stream, dev_idx, stream_id = _acquire_capture_stream(device, cuda_api)
 
-    side_stream.wait_stream(cur_stream)
-    with api.stream(side_stream):
-        for _ in range(n_warm):
-            step_fn()
-    cur_stream.wait_stream(side_stream)
+    prev_ac_cache = torch.is_autocast_cache_enabled() if hasattr(torch, "is_autocast_cache_enabled") else None
+    if prev_ac_cache is not None and hasattr(torch, "set_autocast_cache_enabled"):
+        torch.set_autocast_cache_enabled(False)
+    try:
+        side_stream.wait_stream(cur_stream)
+        with api.stream(side_stream):
+            for _ in range(n_warm):
+                step_fn()
+        cur_stream.wait_stream(side_stream)
 
-    bridge.reset()
+        bridge.reset()
 
-    graph = api.CUDAGraph()
-    side_stream.wait_stream(cur_stream)
-    with api.stream(side_stream):
-        with api.graph(graph, pool=pool, stream=side_stream):
-            step_fn()
-    cur_stream.wait_stream(side_stream)
+        graph = api.CUDAGraph()
+        side_stream.wait_stream(cur_stream)
+        with api.stream(side_stream):
+            with api.graph(graph, pool=pool, stream=side_stream):
+                step_fn()
+        cur_stream.wait_stream(side_stream)
 
-    bridge.reset()
-    return graph
+        bridge.reset()
+        if dev_idx is not None and stream_id is not None:
+            _ACTIVE_CAPTURE_STREAMS.setdefault(dev_idx, set()).add(stream_id)
+            weakref.finalize(graph, _release_capture_stream_id, dev_idx, stream_id)
+        return graph
+    finally:
+        if prev_ac_cache is not None and hasattr(torch, "set_autocast_cache_enabled"):
+            torch.set_autocast_cache_enabled(prev_ac_cache)
 
 
 class _M6StepBucket:
@@ -618,7 +719,7 @@ class _M6StepBucket:
             b_ih: torch.Tensor,
             b_hh: torch.Tensor,
         ) -> None:
-            with torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled):
+            with torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled, cache_enabled=False):
                 if use_compact:
                     mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru = policy._step_pre_gru_compact_core(
                         cv_feat, mv_feat, pair_prior, cv_mask, mv_mask
@@ -725,7 +826,10 @@ class _M6StepBucket:
                     return
                 except Exception as exc:
                     self.fallback_reason = f"cudagraph capture failed ({type(exc).__name__}: {exc})"
-                    self.bridge.reset()
+                    try:
+                        self.bridge.reset()
+                    except Exception:
+                        raise exc from None
                     target = "reduce-overhead"
             else:
                 self.fallback_reason = f"device={self.device.type} does not support CUDA Graphs"
@@ -939,12 +1043,18 @@ class CompiledStepCache:
 
         if entry is not None:
             # Same shape key moved to another device: replace cleanly
+            _release_bucket_graphs((entry,), entry.device, self._cuda_api)
             del self._cache[key]
 
         self.misses += 1
-        while len(self._cache) >= self.max_size:
-            self._cache.popitem(last=False)
-            self.evictions += 1
+        if len(self._cache) >= self.max_size:
+            n_evict = len(self._cache) - self.max_size + 1
+            to_evict = [v for _, v in list(self._cache.items())[:n_evict]]
+            _release_bucket_graphs(to_evict, device, self._cuda_api)
+            del to_evict
+            for _ in range(n_evict):
+                self._cache.popitem(last=False)
+                self.evictions += 1
 
         entry = _M6StepBucket(
             self.policy,
@@ -968,21 +1078,28 @@ class CompiledStepCache:
 
     def invalidate(self, key: Optional[StepBucketKey] = None) -> None:
         if key is None:
+            _release_bucket_graphs(tuple(self._cache.values()), None, self._cuda_api)
             self._cache.clear()
         else:
-            self._cache.pop(key, None)
+            entry = self._cache.get(key)
+            if entry is not None:
+                _release_bucket_graphs((entry,), entry.device, self._cuda_api)
+                del self._cache[key]
 
     def validate_params_or_invalidate(self, key: Optional[StepBucketKey] = None) -> bool:
         """Drop any cached bucket whose policy parameter storage pointers changed."""
         if key is not None:
             entry = self._cache.get(key)
             if entry is not None and not entry.params_valid():
+                _release_bucket_graphs((entry,), entry.device, self._cuda_api)
                 del self._cache[key]
                 return False
             return True
         stale = [k for k, v in self._cache.items() if not v.params_valid()]
-        for k in stale:
-            del self._cache[k]
+        if stale:
+            _release_bucket_graphs(tuple(self._cache[k] for k in stale), None, self._cuda_api)
+            for k in stale:
+                del self._cache[k]
         return len(stale) == 0
 
     def stats(self) -> StepCacheStats:
@@ -1748,7 +1865,7 @@ class _M7DeepStepBucket:
             b_ih: torch.Tensor,
             b_hh: torch.Tensor,
         ) -> None:
-            with torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled):
+            with torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled, cache_enabled=False):
                 if use_compact:
                     mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru = policy._step_pre_gru_compact_core(
                         cv_feat, mv_feat, pair_prior, cv_mask, mv_mask
@@ -1839,7 +1956,10 @@ class _M7DeepStepBucket:
                     return
                 except Exception as exc:
                     self.fallback_reason = f"cudagraph capture failed ({type(exc).__name__}: {exc})"
-                    self.bridge.reset()
+                    try:
+                        self.bridge.reset()
+                    except Exception:
+                        raise exc from None
                     target = "reduce-overhead"
             else:
                 self.fallback_reason = f"device={self.device.type} does not support CUDA Graphs"
@@ -2034,12 +2154,18 @@ class CompiledM7DeepStepCache:
             return entry
 
         if entry is not None:
+            _release_bucket_graphs((entry,), entry.device, self._cuda_api)
             del self._cache[key]
 
         self.misses += 1
-        while len(self._cache) >= self.max_size:
-            self._cache.popitem(last=False)
-            self.evictions += 1
+        if len(self._cache) >= self.max_size:
+            n_evict = len(self._cache) - self.max_size + 1
+            to_evict = [v for _, v in list(self._cache.items())[:n_evict]]
+            _release_bucket_graphs(to_evict, device, self._cuda_api)
+            del to_evict
+            for _ in range(n_evict):
+                self._cache.popitem(last=False)
+                self.evictions += 1
 
         entry = _M7DeepStepBucket(
             self.policy,
@@ -2063,20 +2189,27 @@ class CompiledM7DeepStepCache:
 
     def invalidate(self, key: Optional[M7DeepStepBucketKey] = None) -> None:
         if key is None:
+            _release_bucket_graphs(tuple(self._cache.values()), None, self._cuda_api)
             self._cache.clear()
         else:
-            self._cache.pop(key, None)
+            entry = self._cache.get(key)
+            if entry is not None:
+                _release_bucket_graphs((entry,), entry.device, self._cuda_api)
+                del self._cache[key]
 
     def validate_params_or_invalidate(self, key: Optional[M7DeepStepBucketKey] = None) -> bool:
         if key is not None:
             entry = self._cache.get(key)
             if entry is not None and not entry.params_valid():
+                _release_bucket_graphs((entry,), entry.device, self._cuda_api)
                 del self._cache[key]
                 return False
             return True
         stale = [k for k, v in self._cache.items() if not v.params_valid()]
-        for k in stale:
-            del self._cache[k]
+        if stale:
+            _release_bucket_graphs(tuple(self._cache[k] for k in stale), None, self._cuda_api)
+            for k in stale:
+                del self._cache[k]
         return len(stale) == 0
 
     def stats(self) -> StepCacheStats:
