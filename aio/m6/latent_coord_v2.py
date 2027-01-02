@@ -414,6 +414,72 @@ class TwoHopSharedNeighborBias(nn.Module):
         nn.init.zeros_(self.head_mm.weight)
         nn.init.zeros_(self.head_cc.weight)
 
+    def forward_from_proj(
+        self,
+        z_mv_raw: torch.Tensor,
+        z_cv_raw: torch.Tensor,
+        cv_mask: Optional[torch.Tensor] = None,
+        mv_mask: Optional[torch.Tensor] = None,
+        *,
+        mv_weight: Optional[torch.Tensor] = None,
+        out_dtype: Optional[torch.dtype] = None,
+        heads_first: bool = True,
+    ) -> TwoHopBiasOutput:
+        """Compute `(b_cc, b_mm)` directly from pre-projected `(z_mv_raw, z_cv_raw)` via Gram BMM.
+
+        Avoids intermediate `(..., Ms, Ms, r)` permutes and redundant symmetrization passes (`Z @ Z^T`
+        is identically symmetric). When `heads_first=True`, emits attention-native `(..., H, C, C)`
+        and `(..., H, Ms, Ms)` layouts directly without trailing permutes.
+        """
+        *lead, n_cv, n_mv, r = z_mv_raw.shape
+        dev = z_mv_raw.device
+        dt = z_mv_raw.dtype if out_dtype is None else out_dtype
+        n_lead = 1
+        for d_l in lead:
+            n_lead *= int(d_l)
+        cm = (
+            torch.ones((n_lead, n_cv), device=dev, dtype=torch.float32)
+            if cv_mask is None
+            else cv_mask.to(device=dev, dtype=torch.float32).reshape(n_lead, n_cv)
+        )
+        mm = (
+            torch.ones((n_lead, n_mv), device=dev, dtype=torch.float32)
+            if mv_mask is None
+            else mv_mask.to(device=dev, dtype=torch.float32).reshape(n_lead, n_mv)
+        )
+        wm = mm if mv_weight is None else (mv_weight.to(device=dev, dtype=torch.float32).reshape(n_lead, n_mv) * mm)
+        edge_m = (cm[:, :, None] * mm[:, None, :])[..., None]  # (n_lead, C, Ms, 1)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            z_mv = z_mv_raw.float().reshape(n_lead, n_cv, n_mv, r) * edge_m
+            z_cv = z_cv_raw.float().reshape(n_lead, n_cv, n_mv, r) * edge_m
+            rank_scale = math.sqrt(float(self.rank))
+            H = self.n_heads
+
+            z_mv_n = z_mv * (z_mv.square().sum(dim=(-3, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
+            z_mv_t = z_mv_n.permute(0, 3, 2, 1).reshape(n_lead * r, n_mv, n_cv)
+            s_mm = torch.bmm(z_mv_t, z_mv_t.transpose(1, 2)).reshape(n_lead, r, n_mv * n_mv)
+            raw_mm = torch.matmul(self.head_mm.weight.float(), s_mm).reshape(n_lead, H, n_mv, n_mv)
+
+            z_cv_sw = z_cv * wm.clamp_min(0.0).sqrt()[:, None, :, None]
+            z_cv_n = z_cv_sw * (z_cv_sw.square().sum(dim=(-2, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
+            z_cv_t = z_cv_n.permute(0, 3, 1, 2).reshape(n_lead * r, n_cv, n_mv)
+            s_cc = torch.bmm(z_cv_t, z_cv_t.transpose(1, 2)).reshape(n_lead, r, n_cv * n_cv)
+            raw_cc = torch.matmul(self.head_cc.weight.float(), s_cc).reshape(n_lead, H, n_cv, n_cv)
+
+            mb = self.max_bias
+            b_mm_h = (mb * torch.tanh(raw_mm / mb)) * (mm[:, None, :, None] * mm[:, None, None, :])
+            b_cc_h = (mb * torch.tanh(raw_cc / mb)) * (cm[:, None, :, None] * cm[:, None, None, :])
+
+            if heads_first:
+                b_cc_o = b_cc_h.reshape(*lead, H, n_cv, n_cv)
+                b_mm_o = b_mm_h.reshape(*lead, H, n_mv, n_mv)
+            else:
+                b_cc_o = b_cc_h.permute(0, 2, 3, 1).reshape(*lead, n_cv, n_cv, H)
+                b_mm_o = b_mm_h.permute(0, 2, 3, 1).reshape(*lead, n_mv, n_mv, H)
+
+        return TwoHopBiasOutput(b_cc=b_cc_o.to(dt), b_mm=b_mm_o.to(dt))
+
     def forward(
         self,
         e_cm: torch.Tensor,
@@ -423,51 +489,13 @@ class TwoHopSharedNeighborBias(nn.Module):
         mv_weight: Optional[torch.Tensor] = None,
     ) -> TwoHopBiasOutput:
         """Compute `(b_cc, b_mm)` with shapes `(..., N_cv, N_cv, H)` and `(..., Ms, Ms, H)`."""
-        *lead, n_cv, n_mv, _ = e_cm.shape
-        dev, dt = e_cm.device, e_cm.dtype
-        cm = (
-            torch.ones((*lead, n_cv), device=dev, dtype=torch.float32)
-            if cv_mask is None
-            else cv_mask.to(device=dev, dtype=torch.float32)
+        en = self.norm_edge(e_cm)
+        w_both = torch.cat((self.proj_mv.weight, self.proj_cv.weight), dim=0)
+        z_both = F.linear(en, w_both)
+        z_mv, z_cv = z_both.split((self.rank, self.rank), dim=-1)
+        return self.forward_from_proj(
+            z_mv, z_cv, cv_mask, mv_mask, mv_weight=mv_weight, out_dtype=e_cm.dtype, heads_first=False
         )
-        mm = (
-            torch.ones((*lead, n_mv), device=dev, dtype=torch.float32)
-            if mv_mask is None
-            else mv_mask.to(device=dev, dtype=torch.float32)
-        )
-        wm = mm if mv_weight is None else (mv_weight.to(device=dev, dtype=torch.float32) * mm)
-
-        edge_m = (cm[..., :, None] * mm[..., None, :])[..., None]  # (..., N_cv, Ms, 1)
-        en = self.norm_edge(e_cm) * edge_m.to(dt)
-        z_mv = self.proj_mv(en).float() * edge_m                   # (..., N_cv, Ms, r)
-        z_cv = self.proj_cv(en).float() * edge_m                   # (..., N_cv, Ms, r)
-
-        with torch.amp.autocast(device_type=dev.type, enabled=False):
-            # Scale-invariant L2 shared-neighbor contraction over `(neighbor, rank)`:
-            # - Exact block-diagonal loop-count invariance (`N=1` vs `N=48`, zero 1/sqrt(K) shrinkage).
-            # - Exact dense identical-copy invariance (`K/K == 1`, zero per-scalar eps drift).
-            # - Strictly bounded on dense graphs (zero O(sqrt(N)) diagonal blowup at N=48).
-            # - Exact dual-slot mirror & single-slot parity via mv_weight-scaled CV norm.
-            rank_scale = math.sqrt(float(self.rank))
-            z_mv_n = z_mv * (z_mv.square().sum(dim=(-3, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
-            s_mm = torch.einsum("...ikr,...ilr->...klr", z_mv_n, z_mv_n)
-            s_mm = 0.5 * (s_mm + s_mm.transpose(-3, -2))
-
-            z_cv_sw = z_cv * wm.clamp_min(0.0).sqrt()[..., None, :, None]
-            z_cv_n = z_cv_sw * (z_cv_sw.square().sum(dim=(-2, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
-            s_cc = torch.einsum("...ikr,...jkr->...ijr", z_cv_n, z_cv_n)
-            s_cc = 0.5 * (s_cc + s_cc.transpose(-3, -2))
-
-            mb = self.max_bias
-            raw_mm = F.linear(s_mm, self.head_mm.weight.float())
-            raw_cc = F.linear(s_cc, self.head_cc.weight.float())
-
-            mm_pair = (mm[..., :, None] * mm[..., None, :])[..., None]
-            cc_pair = (cm[..., :, None] * cm[..., None, :])[..., None]
-            b_mm = (mb * torch.tanh(raw_mm / mb)) * mm_pair
-            b_cc = (mb * torch.tanh(raw_cc / mb)) * cc_pair
-
-        return TwoHopBiasOutput(b_cc=b_cc.to(dt), b_mm=b_mm.to(dt))
 
 
 # ==============================================================================
@@ -539,16 +567,24 @@ class MidEdgeRefiner(nn.Module):
         ke = self.km(self.nm(h_mv)) * mm[..., None]            # (..., Ms, d_edge)   [ODD]
         en = self.ne(e_cm) * pm                                # (..., N_cv, Ms, d_edge) [ODD]
 
-        qe_e = qe.unsqueeze(-2).expand(*lead, n_cv, n_mv, self.d_edge)
-        ke_e = ke.unsqueeze(-3).expand(*lead, n_cv, n_mv, self.d_edge)
+        # Exact linear factorization: project node-only terms BEFORE (C, Ms) broadcast,
+        # cutting edge GEMM FLOPs 2.0x and eliminating two giant (..., C, Ms, 3*d_edge) cats.
+        de = self.d_edge
+        wd0, wd12 = self.delta_in.weight[:, :de], self.delta_in.weight[:, de:]
+        ke_d = F.linear(ke, wd0).unsqueeze(-3)                                  # (..., 1, Ms, de)
+        qk_en = torch.cat((qe.unsqueeze(-2) * ke.unsqueeze(-3), en), dim=-1)    # (..., C, Ms, 2*de)
+        delta_h = ke_d + F.linear(qk_en, wd12)
+        delta = self.delta_out(torch.tanh(self.delta_norm(delta_h)))
 
-        feat_odd = torch.cat((ke_e, qe_e * ke_e, en), dim=-1)
-        delta = self.delta_out(torch.tanh(self.delta_norm(self.delta_in(feat_odd))))
-
-        ke_sq = symlog(ke_e.float().square()).to(dt)
-        en_sq = symlog(en.float().square()).to(dt)
-        feat_even = torch.cat((qe_e, ke_sq, en_sq), dim=-1)
-        gate = torch.tanh(self.gate_proj(feat_even))
+        wg0, wg1, wg2 = self.gate_proj.weight.split(de, dim=1)
+        ke_sq_node = symlog(ke.float().square()).to(dt)                         # (..., Ms, de)
+        en_sq = symlog(en.float().square()).to(dt)                              # (..., C, Ms, de)
+        gate_h = (
+            F.linear(qe, wg0).unsqueeze(-2)
+            + F.linear(ke_sq_node, wg1).unsqueeze(-3)
+            + F.linear(en_sq, wg2, self.gate_proj.bias)
+        )
+        gate = torch.tanh(gate_h)
 
         return e_cm + (gate * delta) * pm
 
