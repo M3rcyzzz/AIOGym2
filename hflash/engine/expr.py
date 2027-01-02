@@ -12,14 +12,161 @@ Operations:
   exp, log, sqrt, abs, sign, relu, step (1 where r > 0), tanh, softplus
 min, max, clamp, where, smooth_relu/maximum/minimum/clamp and real powers are composed from them.
 """
+from __future__ import annotations
+
 import hashlib
 import math
+from typing import Any
 import numpy as np
 
 UN = ("exp", "log", "sqrt", "abs", "sign", "relu", "step", "tanh", "softplus")
 CLS = ("lin", "mul", "div") + UN
 INLINE = 4                       # a sum of up to this many terms is merged into the sum that uses it
 TINY = 1e-30
+
+# Cross-platform canonical float quantization for compiled-table fingerprints (#872).
+# 34 significand bits (~10.2 decimal significant digits; quantization step <= 1.16e-10 relative,
+# half-bin tolerance ~5.8e-11 relative): invariant to 1-ULP (~2e-16) libm/constant-folding drift
+# and float64 Newton steady-state solver drift (~2e-14 in bsm1), while strictly sensitive to any
+# genuine physics, parameter, or equation change (>= 1e-9).
+FINGERPRINT_MANTISSA_BITS: int = 34
+_FP_SCALE: int = 1 << FINGERPRINT_MANTISSA_BITS
+_FP_HALF_SCALE: int = 1 << (FINGERPRINT_MANTISSA_BITS - 1)
+_FP_SENTINEL_EXP: int = 1 << 30
+
+
+def canonical_float_pair(value: float) -> tuple[int, int]:
+    """Map an IEEE-754 float to an architecture-invariant `(mantissa_q, exp)` integer pair.
+
+    Normalizes `-0.0 -> (0, 0)`, encodes non-finite values with fixed sentinel pairs, and rounds
+    finite nonzero significands (`math.frexp`, IEEE round-half-to-even) to
+    `FINGERPRINT_MANTISSA_BITS` bits so cross-platform 1-ULP..1e-14 drift hashes identically
+    while genuine physics/parameter changes (>= 1e-9) diverge.
+    """
+    x = float(value)
+    if math.isnan(x):
+        return (0, -_FP_SENTINEL_EXP)
+    if math.isinf(x):
+        return (1 if x > 0.0 else -1, _FP_SENTINEL_EXP)
+    if x == 0.0:
+        return (0, 0)
+    m, exp = math.frexp(x)
+    q = int(round(m * _FP_SCALE))
+    if abs(q) == _FP_SCALE:
+        q = _FP_HALF_SCALE if q > 0 else -_FP_HALF_SCALE
+        exp += 1
+    return (q, int(exp))
+
+
+def canonical_float_str(value: float) -> str:
+    """Architecture-invariant string tag for a float via `canonical_float_pair`."""
+    q, exp = canonical_float_pair(value)
+    if exp == -_FP_SENTINEL_EXP:
+        return "f:nan"
+    if exp == _FP_SENTINEL_EXP:
+        return "f:+inf" if q > 0 else "f:-inf"
+    return f"f:{q}p{exp}"
+
+
+def canonicalize_fingerprint_meta(obj: Any) -> Any:
+    """Recursively canonicalize floating-point values in plant metadata for JSON fingerprinting."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        return canonical_float_str(float(obj))
+    if isinstance(obj, (list, tuple)):
+        return [canonicalize_fingerprint_meta(v) for v in obj]
+    if isinstance(obj, dict):
+        return {str(k): canonicalize_fingerprint_meta(v) for k, v in obj.items()}
+    return obj
+
+
+def update_hash_canonical_array(h: Any, arr: Any) -> None:
+    """Update hash object `h` with a cross-platform canonical representation of array `arr`.
+
+    - Floating arrays: cast to `float64`, normalize `-0.0 -> +0.0`, quantize finite nonzero
+      significands via `np.frexp` + `np.rint` to `FINGERPRINT_MANTISSA_BITS` bits, encode
+      non-finite values with fixed sentinels, and hash little-endian `<i8` `(q, exp)` pairs.
+    - Boolean arrays: hash exact `u1` (`uint8` 0/1) bytes.
+    - Integer arrays: hash exact little-endian `<i8` / `<u8` bytes (invariant to platform int
+      widths and host endianness).
+    Includes canonical kind and shape framing so concatenation boundaries are unambiguous.
+    """
+    a = np.ascontiguousarray(arr)
+    shape_hdr = ",".join(str(d) for d in a.shape)
+    if np.issubdtype(a.dtype, np.floating):
+        flat = np.ascontiguousarray(a, dtype=np.float64).ravel()
+        n = flat.size
+        q = np.zeros(n, dtype="<i8")
+        exp = np.zeros(n, dtype="<i8")
+        finite = np.isfinite(flat)
+        nz = finite & (flat != 0.0)
+        if nz.any():
+            m, e_raw = np.frexp(flat[nz])
+            qi = np.rint(m * float(_FP_SCALE)).astype(np.int64)
+            ei = e_raw.astype(np.int64)
+            carry = np.abs(qi) == _FP_SCALE
+            if carry.any():
+                qi[carry] = np.where(qi[carry] > 0, _FP_HALF_SCALE, -_FP_HALF_SCALE)
+                ei[carry] += 1
+            q[nz] = qi
+            exp[nz] = ei
+        if not finite.all():
+            nan_m = np.isnan(flat)
+            if nan_m.any():
+                q[nan_m] = 0
+                exp[nan_m] = -_FP_SENTINEL_EXP
+            pinf_m = np.isposinf(flat)
+            if pinf_m.any():
+                q[pinf_m] = 1
+                exp[pinf_m] = _FP_SENTINEL_EXP
+            ninf_m = np.isneginf(flat)
+            if ninf_m.any():
+                q[ninf_m] = -1
+                exp[ninf_m] = _FP_SENTINEL_EXP
+        h.update(f"f({shape_hdr}):".encode("ascii"))
+        h.update(q.tobytes())
+        h.update(exp.tobytes())
+    elif np.issubdtype(a.dtype, np.bool_):
+        b = np.ascontiguousarray(a, dtype=np.uint8)
+        h.update(f"b({shape_hdr}):".encode("ascii"))
+        h.update(b.tobytes())
+    elif np.issubdtype(a.dtype, np.signedinteger):
+        iv = np.ascontiguousarray(a, dtype="<i8")
+        h.update(f"i({shape_hdr}):".encode("ascii"))
+        h.update(iv.tobytes())
+    elif np.issubdtype(a.dtype, np.unsignedinteger):
+        uv = np.ascontiguousarray(a, dtype="<u8")
+        h.update(f"u({shape_hdr}):".encode("ascii"))
+        h.update(uv.tobytes())
+    else:
+        h.update(f"o({a.dtype.str};{shape_hdr}):".encode("ascii"))
+        h.update(a.tobytes())
+
+
+def update_hash_compiled_table(h: Any, tab: "Table", *, include_idx: bool = True) -> None:
+    """Update hash object `h` with a cross-platform canonical digest of compiled `Table`."""
+    h.update(f"M={int(tab.M)};count:".encode("ascii"))
+    update_hash_canonical_array(h, np.asarray(tab.count, dtype="<i8"))
+    h.update(b"|ops:")
+    for op_key in sorted(tab.ops.keys()):
+        h.update(f"{int(op_key[0])}:{int(op_key[1])}:".encode("ascii"))
+        for arr in tab.ops[op_key]:
+            update_hash_canonical_array(h, arr)
+    h.update(b"|outs:")
+    for out_k in sorted(tab.outs.keys()):
+        h.update(f"{out_k}:".encode("ascii"))
+        update_hash_canonical_array(h, np.asarray(tab.outs[out_k], dtype="<i8"))
+    if include_idx:
+        idx = getattr(tab, "idx", None) or {}
+        h.update(b"|idx:")
+        for idx_k in sorted(idx.keys()):
+            h.update(f"{idx_k}:".encode("ascii"))
+            update_hash_canonical_array(h, np.asarray(idx[idx_k], dtype="<i8"))
 
 
 def _fold(op, v):

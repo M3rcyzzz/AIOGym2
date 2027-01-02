@@ -38,6 +38,7 @@ from hflash.core.linear_kernel import (
 from hflash.core.rng import expand_unit_seeds
 from hflash.core.step import observe, reset
 from hflash.core.types import ProcessBatch, SimState
+from hflash.engine.expr import canonicalize_fingerprint_meta, update_hash_compiled_table
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
@@ -1258,49 +1259,65 @@ def _slice_unit_tensor(t: Optional[torch.Tensor], u: int, n: int) -> Optional[to
 
 
 def _live_plant_fingerprint(plant: Any) -> str:
-    """Compute a live (uncached) SHA-1 fingerprint of a symbolic `Plant` and its compiled tables."""
+    """Compute a live (uncached) cross-platform canonical SHA-1 fingerprint of a symbolic `Plant`."""
     h = hashlib.sha1()
+    meta_payload = dict(
+        name=str(getattr(plant, "name", "")),
+        dt=float(getattr(plant, "dt", 0.0)),
+        time_unit=float(getattr(plant, "time_unit", 1.0)),
+        substeps=int(getattr(plant, "substeps", 1)),
+        refresh=bool(getattr(plant, "refresh", False)),
+        nx=int(getattr(plant, "nx", 0)),
+        nw=int(getattr(plant, "nw", 0)),
+        np=int(getattr(plant, "np", 0)),
+        ny=int(getattr(plant, "ny", 0)),
+        xs=[
+            (str(s["name"]), float(s["lo"]), float(s["hi"]), float(s["scale"]), float(s["mass"]))
+            for s in getattr(plant, "xs", ())
+        ],
+        ws=[
+            (
+                str(w["name"]),
+                str(w["kind"]),
+                float(w["lo"]),
+                float(w["hi"]),
+                float(w["nom"]),
+                float(w.get("slew", 0.0)),
+                bool(w.get("measured", False)),
+            )
+            for w in getattr(plant, "ws", ())
+        ],
+        ps=[
+            (str(p["name"]), float(p["nom"]), float(p["lo"]), float(p["hi"]))
+            for p in getattr(plant, "ps", ())
+        ],
+        ys=[
+            (
+                str(o["name"]),
+                None if o.get("range") is None else [None if x is None else float(x) for x in o["range"]],
+                None if o.get("band") is None else float(o["band"]),
+                None if o.get("lo") is None else float(o["lo"]),
+                None if o.get("hi") is None else float(o["hi"]),
+                None if o.get("trip") is None else (
+                    [None if x is None else float(x) for x in o["trip"]]
+                    if isinstance(o["trip"], (list, tuple))
+                    else float(o["trip"])
+                ),
+            )
+            for o in getattr(plant, "ys", ())
+        ],
+    )
     meta_hdr = json.dumps(
-        dict(
-            name=str(getattr(plant, "name", "")),
-            dt=float(getattr(plant, "dt", 0.0)),
-            time_unit=float(getattr(plant, "time_unit", 1.0)),
-            substeps=int(getattr(plant, "substeps", 1)),
-            refresh=bool(getattr(plant, "refresh", False)),
-            nx=int(getattr(plant, "nx", 0)),
-            nw=int(getattr(plant, "nw", 0)),
-            np=int(getattr(plant, "np", 0)),
-            ny=int(getattr(plant, "ny", 0)),
-            xs=[(s["name"], s["lo"], s["hi"], s["scale"], s["mass"]) for s in getattr(plant, "xs", ())],
-            ws=[
-                (w["name"], w["kind"], w["lo"], w["hi"], w["nom"], w.get("slew", 0.0), w.get("measured", False))
-                for w in getattr(plant, "ws", ())
-            ],
-            ps=[(p["name"], p["nom"], p["lo"], p["hi"]) for p in getattr(plant, "ps", ())],
-            ys=[
-                (o["name"], o.get("range"), o.get("band"), o.get("lo"), o.get("hi"), o.get("trip"))
-                for o in getattr(plant, "ys", ())
-            ],
-        ),
+        canonicalize_fingerprint_meta(meta_payload),
         sort_keys=True,
-        allow_nan=True,
+        separators=(",", ":"),
+        allow_nan=False,
     )
     h.update(meta_hdr.encode("utf-8"))
     if hasattr(plant, "table") and callable(plant.table):
         for kind in ("f", "fj", "y"):
-            tab = plant.table(kind)
-            h.update(kind.encode("ascii"))
-            h.update(np.ascontiguousarray(tab.count, dtype=np.int64).tobytes())
-            for op_key in sorted(tab.ops.keys()):
-                h.update(f"{op_key[0]}:{op_key[1]}".encode("ascii"))
-                for arr in tab.ops[op_key]:
-                    h.update(np.ascontiguousarray(arr).tobytes())
-            for out_k in sorted(tab.outs.keys()):
-                h.update(out_k.encode("ascii"))
-                h.update(np.ascontiguousarray(tab.outs[out_k]).tobytes())
-            for idx_k in sorted(tab.idx.keys()):
-                h.update(idx_k.encode("ascii"))
-                h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
+            h.update(f"|{kind}:".encode("ascii"))
+            update_hash_compiled_table(h, plant.table(kind))
     return h.hexdigest()
 
 

@@ -630,7 +630,7 @@
           "norm_reason": null,
           "n_units": 3,
           "steps": 384,
-          "batch_sha256": "dfc30883a7994809f89d8f56378011beb654976225a37ea816f9d2d45cda17ca",
+          "batch_sha256": "a70c48e1b1c007d3359e08b9442ad7d3311b8d8513cb7dc4ea9086cb4d9d91ce",
           "tau_floor": 0.789896,
           "anchor_sources": [
             "exact_linear_now",
@@ -2105,7 +2105,7 @@
           "norm_reason": "invalid or unsafe Hold baseline (hold_tripped=[0])",
           "n_units": 6,
           "steps": 720,
-          "batch_sha256": "331e3352d742fb2b20450ae43a93034e21087ab663b5268cde82a052522c5b0f",
+          "batch_sha256": "30a4e5d869336cc0ab33b2a16a7382817d77f8b3569422abb752452593818d3a",
           "tau_floor": 2.274729,
           "anchor_sources": [
             "exact_linear_now",

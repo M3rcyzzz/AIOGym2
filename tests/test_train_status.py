@@ -930,7 +930,7 @@ def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
     cur_refs = ts._load_dev_bench_refs()
     assert cur_refs is not None
     cur_refs_sha = hashlib.sha256(ts.DEV_BENCH_REFS_PATH.read_bytes()).hexdigest()
-    assert cur_refs_sha.startswith("f86b79853ae3")
+    assert cur_refs_sha.startswith("8f63d4e226e3")
 
     def _build_payload(refs_doc, mode_key, *, include_sha=True, loss_scale=1.0):
         mref = refs_doc["modes"][mode_key]
