@@ -343,8 +343,8 @@ def _agg_basis_seq(x_pad: torch.Tensor, conv_w: torch.Tensor, T: int, max_lag: i
 
 def _agg_basis_step(
     ring: torch.Tensor,
-    ptr: int,
-    filled: int,
+    ptr: Union[int, torch.Tensor],
+    filled: Union[int, torch.Tensor],
     max_lag: int,
     ar_lags: torch.Tensor,
     basis: torch.Tensor,
@@ -695,26 +695,33 @@ class BiCausalNormEdgePipe(nn.Module):
         self,
         *,
         seq: bool = False,
+        step: bool = False,
         seq_mode: str = "default",
+        step_mode: str = "default",
         dynamic: bool = True,
         backend: str = "inductor",
         allow_b1: Optional[bool] = None,
     ) -> None:
-        """Attach `torch.compile` hooks to the heavy pairwise scan + edge MLP chunk without altering `state_dict()`."""
+        """Attach `torch.compile` hooks to heavy pairwise scan / step EMA + edge MLP kernels without altering `state_dict()`."""
         self._compiled_fns.clear()
         eff_allow_b1 = (not bool(dynamic)) if allow_b1 is None else bool(allow_b1)
         self._compile_min_b = 1 if eff_allow_b1 else 2
-        if not seq or not hasattr(torch, "compile"):
+        if not (seq or step) or not hasattr(torch, "compile"):
             return
         from aio.m6.model import _compile_m6_callable, _configure_m6_dynamo
 
         _configure_m6_dynamo()
-        self._compiled_fns["seq_chunk_base"] = _compile_m6_callable(
-            self._forward_seq_chunk_base, mode=seq_mode, dynamic=dynamic, backend=backend
-        )
-        if self.selective_graph:
-            self._compiled_fns["seq_chunk_sel"] = _compile_m6_callable(
-                self._forward_seq_chunk_sel, mode=seq_mode, dynamic=dynamic, backend=backend
+        if seq:
+            self._compiled_fns["seq_chunk_base"] = _compile_m6_callable(
+                self._forward_seq_chunk_base, mode=seq_mode, dynamic=dynamic, backend=backend
+            )
+            if self.selective_graph:
+                self._compiled_fns["seq_chunk_sel"] = _compile_m6_callable(
+                    self._forward_seq_chunk_sel, mode=seq_mode, dynamic=dynamic, backend=backend
+                )
+        if step:
+            self._compiled_fns["step_ema_finish"] = _compile_m6_callable(
+                self._step_ema_and_finish_core, mode=step_mode, dynamic=dynamic, backend=backend
             )
 
     def init_state(
@@ -1492,6 +1499,214 @@ class BiCausalNormEdgePipe(nn.Module):
             return e_cm, delta_h_cv, next_state, corr_dict
         return e_cm, delta_h_cv, next_state
 
+    def _step_ema_and_finish_core(
+        self,
+        q_fwd: torch.Tensor,
+        q_rev: torch.Tensor,
+        g_exc: torch.Tensor,
+        pair_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mm_slot: torch.Tensor,
+        w_slot: torch.Tensor,
+        k_bins: torch.Tensor,
+        m_bins: torch.Tensor,
+        g_fwd_tap: torch.Tensor,
+        fill_fwd_tap: torch.Tensor,
+        k_cv_lags: torch.Tensor,
+        rev_fill_tap: torch.Tensor,
+        fwd_num_f: torch.Tensor,
+        fwd_sq_f: torch.Tensor,
+        fwd_sk_f: torch.Tensor,
+        fwd_w_f: torch.Tensor,
+        fwd_num_s: torch.Tensor,
+        fwd_sq_s: torch.Tensor,
+        fwd_sk_s: torch.Tensor,
+        fwd_w_s: torch.Tensor,
+        rev_num_f: torch.Tensor,
+        rev_sq_f: torch.Tensor,
+        rev_sk_f: torch.Tensor,
+        rev_w_f: torch.Tensor,
+        rev_num_s: torch.Tensor,
+        rev_sq_s: torch.Tensor,
+        rev_sk_s: torch.Tensor,
+        rev_w_s: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Pure-tensor single-tick EMA update + cosine normalization + `_finish_edge_pipe` (compile & CUDA-Graph safe)."""
+        B, C = int(q_fwd.shape[0]), int(q_fwd.shape[1])
+        Ms = int(q_rev.shape[1])
+        dev, dt = q_fwd.device, q_fwd.dtype
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            gf_fwd, gs_fwd, gf_rev, gs_rev = self._gammas()
+            w_prior_f = F.softplus(self.shrink_prior_raw[0].float())
+            w_prior_s = F.softplus(self.shrink_prior_raw[1].float())
+            pm_f = (cv_mask[:, :, None] * mm_slot[:, None, :]).float()
+
+            # ---- Forward (u -> y) updates ----
+            qf_f = q_fwd.float()
+            psi_fwd = (qf_f.unsqueeze(2) * k_bins.unsqueeze(1)) * pm_f[..., None, None]
+            qf_sq = qf_f.square().sum(dim=-1) * cv_mask.float().unsqueeze(-1)
+            kf_sq = k_bins.square().sum(dim=-1) * mm_slot.float().unsqueeze(-1)
+
+            gf_b = gf_fwd[None, None, :]
+            fwd_num_f_n = gf_fwd[None, None, None, :, None] * fwd_num_f.float() + (1.0 - gf_fwd)[None, None, None, :, None] * psi_fwd
+            fwd_sq_f_n = gf_b * fwd_sq_f.float() + (1.0 - gf_b) * qf_sq
+            fwd_sk_f_n = gf_b * fwd_sk_f.float() + (1.0 - gf_b) * kf_sq
+            fwd_w_f_n = gf_b * fwd_w_f.float() + (1.0 - gf_b) * fill_fwd_tap
+
+            alpha_fwd_s = (1.0 - gs_fwd)[None, None, :] * g_fwd_tap
+            decay_fwd_s = 1.0 - alpha_fwd_s
+            qf_sq_edge = qf_sq.unsqueeze(2).expand(B, C, Ms, self.n_fwd_taps) * pm_f[..., None]
+            fwd_num_s_n = decay_fwd_s[:, None, :, :, None] * fwd_num_s.float() + alpha_fwd_s[:, None, :, :, None] * psi_fwd
+            fwd_sq_s_n = decay_fwd_s[:, None, :, :] * fwd_sq_s.float() + alpha_fwd_s[:, None, :, :] * qf_sq_edge
+            fwd_sk_s_n = decay_fwd_s * fwd_sk_s.float() + alpha_fwd_s * kf_sq
+            fwd_w_s_n = decay_fwd_s * fwd_w_s.float() + alpha_fwd_s
+
+            # ---- Reverse (y -> u) updates ----
+            qr_f = q_rev.float()
+            psi_rev = (k_cv_lags.unsqueeze(2) * qr_f.unsqueeze(1)) * pm_f[..., None, None]
+            qr_sq = qr_f.square().sum(dim=-1) * mm_slot.float().unsqueeze(-1)
+            kr_sq = k_cv_lags.square().sum(dim=-1) * cv_mask.float().unsqueeze(-1)
+
+            gr_b = gf_rev[None, None, :]
+            rev_num_f_n = gf_rev[None, None, None, :, None] * rev_num_f.float() + (1.0 - gf_rev)[None, None, None, :, None] * psi_rev
+            rev_sq_f_n = gr_b * rev_sq_f.float() + (1.0 - gr_b) * qr_sq
+            rev_sk_f_n = gr_b * rev_sk_f.float() + (1.0 - gr_b) * kr_sq
+            rev_w_f_n = gr_b * rev_w_f.float() + (1.0 - gr_b) * rev_fill_tap
+
+            g_rev_tap = g_exc.float().unsqueeze(-1).expand(B, Ms, self.n_rev_lags)
+            alpha_rev_s = (1.0 - gs_rev)[None, None, :] * g_rev_tap
+            decay_rev_s = 1.0 - alpha_rev_s
+            kr_sq_edge = kr_sq.unsqueeze(2).expand(B, C, Ms, self.n_rev_lags) * pm_f[..., None]
+            rev_num_s_n = decay_rev_s[:, None, :, :, None] * rev_num_s.float() + alpha_rev_s[:, None, :, :, None] * psi_rev
+            rev_sq_s_n = decay_rev_s * rev_sq_s.float() + alpha_rev_s * qr_sq
+            rev_sk_s_n = decay_rev_s[:, None, :, :] * rev_sk_s.float() + alpha_rev_s[:, None, :, :] * kr_sq_edge
+            rev_w_s_n = decay_rev_s * rev_w_s.float() + alpha_rev_s
+
+            # ---- Confidence-shrunk running cosine normalization + even energy confidence ----
+            rho_fwd_f, p_ff = self._cosine_norm(
+                fwd_num_f_n, fwd_sq_f_n.unsqueeze(2), fwd_sk_f_n.unsqueeze(1), fwd_w_f_n.unsqueeze(1), w_prior_f
+            )
+            rho_fwd_s, p_fs = self._cosine_norm(
+                fwd_num_s_n, fwd_sq_s_n, fwd_sk_s_n.unsqueeze(1), fwd_w_s_n.unsqueeze(1), w_prior_s
+            )
+            rho_rev_f, p_rf = self._cosine_norm(
+                rev_num_f_n, rev_sq_f_n.unsqueeze(1), rev_sk_f_n.unsqueeze(2), rev_w_f_n.unsqueeze(1), w_prior_f
+            )
+            rho_rev_s, p_rs = self._cosine_norm(
+                rev_num_s_n, rev_sq_s_n.unsqueeze(1), rev_sk_s_n, rev_w_s_n.unsqueeze(1), w_prior_s
+            )
+
+            e_conf = torch.stack(
+                (
+                    torch.log1p(p_ff.mean(dim=-1) * 16.0),
+                    torch.log1p(p_fs.mean(dim=-1) * 16.0),
+                    torch.log1p(p_rf.mean(dim=-1) * 16.0),
+                    torch.log1p(p_rs.mean(dim=-1) * 16.0),
+                ),
+                dim=-1,
+            )
+
+        e_cm, delta_h_cv, _ = self._finish_edge_pipe(
+            rho_fwd_f, rho_fwd_s, rho_rev_f, rho_rev_s, e_conf,
+            pair_prior_slot, m_bins, cv_mask, mm_slot, w_slot, dt,
+        )
+        return (
+            e_cm, delta_h_cv,
+            fwd_num_f_n, fwd_sq_f_n, fwd_sk_f_n, fwd_w_f_n,
+            fwd_num_s_n, fwd_sq_s_n, fwd_sk_s_n, fwd_w_s_n,
+            rev_num_f_n, rev_sq_f_n, rev_sk_f_n, rev_w_f_n,
+            rev_num_s_n, rev_sq_s_n, rev_sk_s_n, rev_w_s_n,
+        )
+
+    def _forward_step_core_inplace(
+        self,
+        h_cv: torch.Tensor,
+        dh_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        dh_mv: torch.Tensor,
+        mv_feat_slot: torch.Tensor,
+        pair_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mm_slot: torch.Tensor,
+        w_slot: torch.Tensor,
+        confirm_mask: Optional[torch.Tensor],
+        excitation_u: Optional[torch.Tensor],
+        fwd_num_f: torch.Tensor,
+        fwd_sq_f: torch.Tensor,
+        fwd_sk_f: torch.Tensor,
+        fwd_w_f: torch.Tensor,
+        fwd_num_s: torch.Tensor,
+        fwd_sq_s: torch.Tensor,
+        fwd_sk_s: torch.Tensor,
+        fwd_w_s: torch.Tensor,
+        rev_num_f: torch.Tensor,
+        rev_sq_f: torch.Tensor,
+        rev_sk_f: torch.Tensor,
+        rev_w_f: torch.Tensor,
+        rev_num_s: torch.Tensor,
+        rev_sq_s: torch.Tensor,
+        rev_sk_s: torch.Tensor,
+        rev_w_s: torch.Tensor,
+        k_mv_ring: torch.Tensor,
+        pipe_ring: torch.Tensor,
+        exc_ring: torch.Tensor,
+        k_cv_ring: torch.Tensor,
+        ptr_t: torch.Tensor,
+        filled_t: torch.Tensor,
+        rev_ptr_t: torch.Tensor,
+        rev_filled_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-buffer tensor-cursor single-tick step (zero Python cursors, 100% CUDA-Graph capture safe)."""
+        B, Ms, dev = int(h_cv.shape[0]), int(h_mv.shape[1]), h_cv.device
+        q_fwd, k_mv, q_rev, k_cv, m_pipe, g_exc = self._proj_inputs(
+            h_cv, dh_cv, h_mv, dh_mv, mv_feat_slot, cv_mask, mm_slot, confirm_mask, excitation_u
+        )
+        w_rev = self.max_rev_lag + 1
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            ptr_0 = ptr_t[0]
+            rev_ptr_0 = rev_ptr_t[0]
+            k_bins = _agg_basis_step(k_mv_ring, ptr_0, filled_t, self.max_lag, self._ar_lags, self._fwd_basis)
+            m_bins = _agg_basis_step(pipe_ring, ptr_0, filled_t, self.max_lag, self._ar_lags, self._fwd_basis).reshape(
+                B, Ms, self.d_pipe
+            )
+            e_bins = _agg_basis_step(exc_ring, ptr_0, filled_t, self.max_lag, self._ar_lags, self._fwd_exc_basis)
+            g_fwd_tap = (e_bins[..., 0] * mm_slot.float().unsqueeze(-1)).clamp(0.0, 1.0)
+            fill_fwd_tap = (e_bins[..., 1] * mm_slot.float().unsqueeze(-1)).clamp(0.0, 1.0)
+
+            k_mv_ring.index_copy_(2, ptr_t, k_mv.to(k_mv_ring.dtype).unsqueeze(2))
+            pipe_ring.index_copy_(2, ptr_t, m_pipe.to(pipe_ring.dtype).unsqueeze(2))
+            exc_ring.index_copy_(
+                2, ptr_t, torch.stack((g_exc.float(), mm_slot.float()), dim=-1).to(exc_ring.dtype).unsqueeze(2)
+            )
+            k_cv_ring.index_copy_(2, rev_ptr_t, k_cv.to(k_cv_ring.dtype).unsqueeze(2))
+
+            rev_slots = torch.remainder(rev_ptr_0 - self._rev_lags_t, w_rev)
+            rev_valid = (self._rev_lags_t <= rev_filled_t).to(torch.float32)
+            k_cv_lags = k_cv_ring.index_select(2, rev_slots).float() * rev_valid[None, None, :, None]
+            rev_fill_tap = rev_valid[None, None, :] * mm_slot.float().unsqueeze(-1)
+
+        res = self._step_ema_and_finish_core(
+            q_fwd, q_rev, g_exc, pair_prior_slot, cv_mask, mm_slot, w_slot,
+            k_bins, m_bins, g_fwd_tap, fill_fwd_tap, k_cv_lags, rev_fill_tap,
+            fwd_num_f, fwd_sq_f, fwd_sk_f, fwd_w_f,
+            fwd_num_s, fwd_sq_s, fwd_sk_s, fwd_w_s,
+            rev_num_f, rev_sq_f, rev_sk_f, rev_w_f,
+            rev_num_s, rev_sq_s, rev_sk_s, rev_w_s,
+        )
+        e_cm, delta_h_cv = res[0], res[1]
+        for dst, src in zip(
+            (
+                fwd_num_f, fwd_sq_f, fwd_sk_f, fwd_w_f,
+                fwd_num_s, fwd_sq_s, fwd_sk_s, fwd_w_s,
+                rev_num_f, rev_sq_f, rev_sk_f, rev_w_f,
+                rev_num_s, rev_sq_s, rev_sk_s, rev_w_s,
+            ),
+            res[2:18],
+        ):
+            dst.copy_(src)
+        return e_cm, delta_h_cv
+
     def step(
         self,
         h_cv: torch.Tensor,
@@ -1562,6 +1777,62 @@ class BiCausalNormEdgePipe(nn.Module):
             k_cv_lags = k_cv_ring_n.index_select(2, rev_slots).float() * rev_valid[None, None, :, None]
             rev_fill_tap = rev_valid[None, None, :] * mm_slot.float().unsqueeze(-1)
 
+        if (not return_sel_logits) and (not return_corr):
+            can_comp_step = (
+                ("step_ema_finish" in self._compiled_fns)
+                and (B >= self._compile_min_b)
+                and (C >= 2)
+                and (Ms >= 2)
+            )
+            step_fn = (
+                self._compiled_fns["step_ema_finish"]
+                if can_comp_step
+                else self._step_ema_and_finish_core
+            )
+            res = step_fn(
+                q_fwd, q_rev, g_exc, pair_prior_slot, cv_mask, mm_slot, w_slot,
+                k_bins, m_bins, g_fwd_tap, fill_fwd_tap, k_cv_lags, rev_fill_tap,
+                st.fwd_num_f.to(dev), st.fwd_sq_f.to(dev), st.fwd_sk_f.to(dev), st.fwd_w_f.to(dev),
+                st.fwd_num_s.to(dev), st.fwd_sq_s.to(dev), st.fwd_sk_s.to(dev), st.fwd_w_s.to(dev),
+                st.rev_num_f.to(dev), st.rev_sq_f.to(dev), st.rev_sk_f.to(dev), st.rev_w_f.to(dev),
+                st.rev_num_s.to(dev), st.rev_sq_s.to(dev), st.rev_sk_s.to(dev), st.rev_w_s.to(dev),
+            )
+            e_cm, delta_h_cv = res[0], res[1]
+            (
+                fwd_num_f_n, fwd_sq_f_n, fwd_sk_f_n, fwd_w_f_n,
+                fwd_num_s_n, fwd_sq_s_n, fwd_sk_s_n, fwd_w_s_n,
+                rev_num_f_n, rev_sq_f_n, rev_sk_f_n, rev_w_f_n,
+                rev_num_s_n, rev_sq_s_n, rev_sk_s_n, rev_w_s_n,
+            ) = res[2:18]
+            next_state = BiCausalEdgePipeState(
+                fwd_num_f=fwd_num_f_n,
+                fwd_sq_f=fwd_sq_f_n,
+                fwd_sk_f=fwd_sk_f_n,
+                fwd_w_f=fwd_w_f_n,
+                fwd_num_s=fwd_num_s_n,
+                fwd_sq_s=fwd_sq_s_n,
+                fwd_sk_s=fwd_sk_s_n,
+                fwd_w_s=fwd_w_s_n,
+                rev_num_f=rev_num_f_n,
+                rev_sq_f=rev_sq_f_n,
+                rev_sk_f=rev_sk_f_n,
+                rev_w_f=rev_w_f_n,
+                rev_num_s=rev_num_s_n,
+                rev_sq_s=rev_sq_s_n,
+                rev_sk_s=rev_sk_s_n,
+                rev_w_s=rev_w_s_n,
+                k_mv_ring=k_mv_ring_n,
+                pipe_ring=pipe_ring_n,
+                exc_ring=exc_ring_n,
+                k_cv_ring=k_cv_ring_n,
+                ptr=(st.ptr + 1) % w_fwd,
+                filled=min(st.filled + 1, self.max_lag),
+                rev_ptr=(st.rev_ptr + 1) % w_rev,
+                rev_filled=min(st.rev_filled + 1, self.max_rev_lag),
+            )
+            return e_cm, delta_h_cv, next_state
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
             gf_fwd, gs_fwd, gf_rev, gs_rev = self._gammas()
             w_prior_f = F.softplus(self.shrink_prior_raw[0].float())
             w_prior_s = F.softplus(self.shrink_prior_raw[1].float())

@@ -393,6 +393,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = build_config_from_args(args)
     summary = RLOOV2Trainer(cfg).train()
+    if summary.get("preempted"):
+        print(
+            f"[m6:rloo-v2] preempted cleanly (signal={summary.get('stop_signal')}): "
+            f"step={summary['completed_step']}/{cfg.steps} "
+            f"best_screen={summary['best_screen_score']}@{summary['best_screen_step']} "
+            f"best_full720={summary['best_full720_score']}@{summary['best_full720_step']}",
+            flush=True,
+        )
+        return 0 if int(summary["completed_step"]) >= int(cfg.steps) else 143
     print(
         f"[m6:rloo-v2] done: step={summary['completed_step']} "
         f"best_screen={summary['best_screen_score']}@{summary['best_screen_step']} "

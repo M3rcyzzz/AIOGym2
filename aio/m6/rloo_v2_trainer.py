@@ -24,6 +24,8 @@ import math
 import os
 from pathlib import Path
 import random
+import signal
+import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
@@ -146,9 +148,11 @@ from aio.m6.shape_bucket import (
 )
 from aio.m6.step_fastpath import (
     CUDAGraphM6Stepper,
+    CUDAGraphM7DeepStepper,
     FusedObsFeaturePacker,
     PreallocatedRolloutFrameBuffer,
     StepperBackend,
+    _has_inductor_triton,
 )
 from aio.m6.trainer import (
     _EVENT_TIMING_BIG_SENTINEL,
@@ -161,6 +165,7 @@ from aio.m6.trainer import (
     _SEQ_KEYS,
     _cat_m6_states,
     _clip_m6_grads,
+    _cuda_tf32_matmul_scope,
     _expand_obs_tracker,
     _mask_obs_by_prior,
     _step_cost,
@@ -2076,6 +2081,36 @@ def _make_zero_sync_obs_masker(
     return _mask_partial_both
 
 
+class _PreemptedStop(Exception):
+    """Internal control-flow signal raised at clean pre-mutation rollout boundaries on SIGTERM."""
+
+
+def _trim_jsonl_after_step(path: Path, max_step: int) -> int:
+    """Atomically prune trailing JSONL rows with `step > max_step` (or truncated lines) on `--resume`."""
+    if not path.is_file():
+        return 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    trimmed = 0
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            trimmed += 1
+            continue
+        rec_step = rec.get("step", rec.get("iter"))
+        if isinstance(rec_step, (int, float)) and int(rec_step) > int(max_step):
+            trimmed += 1
+            continue
+        kept.append(s)
+    if trimmed > 0:
+        write_text_atomic(path, ("\n".join(kept) + ("\n" if kept else "")))
+    return trimmed
+
+
 # ==============================================================================
 # Pure Black-Box `CRN-RLOO v2` Trainer
 # ==============================================================================
@@ -2183,17 +2218,20 @@ class RLOOV2Trainer:
         self._supports_compact_ms_seq: bool = _fn_supports_kwarg(self.model.forward_seq, "compact_ms")
 
         # Opt-in Blackwell G4 roof-line fast paths (default False => 100% OFF parity).
-        # Cleanly falls back to eager for M7DeepPolicy or non-gapless edge-pipe variants.
+        # Gapless M6Policy uses CUDAGraphM6Stepper; M7DeepPolicy uses CUDAGraphM7DeepStepper;
+        # non-gapless M6Policy variants cleanly fall back to eager stepper/bucketing.
         self._m6_gapless_fastpath_ok: bool = (
             (not self.is_m7_deep)
             and (getattr(self.m6_cfg, "edge_pipe_mode", "gapless") == "gapless")
             and (getattr(self.model, "edge_pipe_bridge", None) is None)
         )
+        self._fastpath_stepper_ok: bool = self._m6_gapless_fastpath_ok or self.is_m7_deep
         self._use_shape_bucketing: bool = (
-            (bool(cfg.shape_bucketing) or bool(cfg.compile_model)) and self._m6_gapless_fastpath_ok
+            ((bool(cfg.shape_bucketing) or bool(cfg.compile_model)) and self._m6_gapless_fastpath_ok)
+            or (bool(cfg.shape_bucketing) and self.is_m7_deep)
         )
         self._use_fast_rollout: bool = bool(cfg.cuda_graph_rollout) or bool(cfg.compile_model)
-        self._use_cuda_graph_stepper: bool = self._use_fast_rollout and self._m6_gapless_fastpath_ok
+        self._use_cuda_graph_stepper: bool = self._use_fast_rollout and self._fastpath_stepper_ok
         self._use_compile: bool = (
             bool(cfg.compile_model)
             and (self._m6_gapless_fastpath_ok or self.is_m7_deep)
@@ -2206,36 +2244,38 @@ class RLOOV2Trainer:
         self._packer_cache_max: int = 16
         self._compile_backend_resolved: Optional[str] = None
         self._rollout_bf16_model: Optional[M6Policy] = None
-        self._rollout_stepper: Optional[CUDAGraphM6Stepper] = None
+        self._rollout_stepper: Optional[Union[CUDAGraphM6Stepper, CUDAGraphM7DeepStepper]] = None
+        self._pre_rollout_stepper: Optional[CUDAGraphM7DeepStepper] = None
 
         if self._use_compile:
             cb_raw = str(cfg.compile_backend).strip()
-            eff_seq_backend = (
-                ("inductor" if self.device.type == "cuda" else "aot_eager")
-                if cb_raw == "auto"
-                else cb_raw
-            )
-            self._compile_backend_resolved = eff_seq_backend
-            eff_compile_dynamic = not self._use_shape_bucketing
-            try:
-                self.model.compile_modules(
-                    seq=True,
-                    step=False,
-                    mode="default",
-                    dynamic=eff_compile_dynamic,
-                    backend=eff_seq_backend,
-                    allow_b1=True,
-                )
-                self.anchor_model.compile_modules(
-                    seq=True,
-                    step=False,
-                    mode="default",
-                    dynamic=eff_compile_dynamic,
-                    backend=eff_seq_backend,
-                    allow_b1=True,
-                )
-                if self.active_anchor_model is not None:
-                    self.active_anchor_model.compile_modules(
+            if cb_raw == "auto":
+                if self.device.type == "cuda":
+                    eff_seq_backend: Optional[str] = "inductor" if _has_inductor_triton() else None
+                else:
+                    eff_seq_backend = "aot_eager"
+            elif cb_raw == "inductor" and self.device.type == "cuda" and (not _has_inductor_triton()):
+                eff_seq_backend = None
+            else:
+                eff_seq_backend = cb_raw
+
+            if eff_seq_backend is None:
+                self._use_compile = False
+                self._compile_backend_resolved = None
+            else:
+                self._compile_backend_resolved = eff_seq_backend
+                eff_compile_dynamic = not self._use_shape_bucketing
+                compile_model_step = bool(self.is_m7_deep or (not self._use_cuda_graph_stepper))
+                try:
+                    self.model.compile_modules(
+                        seq=True,
+                        step=compile_model_step,
+                        mode="default",
+                        dynamic=eff_compile_dynamic,
+                        backend=eff_seq_backend,
+                        allow_b1=True,
+                    )
+                    self.anchor_model.compile_modules(
                         seq=True,
                         step=False,
                         mode="default",
@@ -2243,13 +2283,22 @@ class RLOOV2Trainer:
                         backend=eff_seq_backend,
                         allow_b1=True,
                     )
-            except Exception:
-                self.model.uncompile_modules()
-                self.anchor_model.uncompile_modules()
-                if self.active_anchor_model is not None:
-                    self.active_anchor_model.uncompile_modules()
-                self._use_compile = False
-                self._compile_backend_resolved = None
+                    if self.active_anchor_model is not None:
+                        self.active_anchor_model.compile_modules(
+                            seq=True,
+                            step=False,
+                            mode="default",
+                            dynamic=eff_compile_dynamic,
+                            backend=eff_seq_backend,
+                            allow_b1=True,
+                        )
+                except Exception:
+                    self.model.uncompile_modules()
+                    self.anchor_model.uncompile_modules()
+                    if self.active_anchor_model is not None:
+                        self.active_anchor_model.uncompile_modules()
+                    self._use_compile = False
+                    self._compile_backend_resolved = None
 
         if self._use_cuda_graph_stepper:
             if self.device.type == "cuda":
@@ -2265,13 +2314,32 @@ class RLOOV2Trainer:
                 stepper_pol = self._rollout_bf16_model
             else:
                 stepper_pol = self.model
-            # Cap CUDA-graph stepper cache at 4 buckets (prevents 10-15 GiB permanent KV cache bloat on 48 GiB MIG)
-            self._rollout_stepper = CUDAGraphM6Stepper(
-                stepper_pol,
-                max_cache_size=4,
-                backend=stepper_backend,
-                autocast_dtype=(torch.bfloat16 if self.use_bf16 else None),
-            )
+            # Cap CUDA-graph stepper cache at 4 buckets (2 on <=24 GiB cards) to avoid permanent KV bloat
+            stepper_cache_sz = 2 if (self._gpu_mem_gib is not None and self._gpu_mem_gib <= 24.0) else 4
+            ac_dt = torch.bfloat16 if self.use_bf16 else None
+            if self.is_m7_deep:
+                assert isinstance(stepper_pol, M7DeepPolicy)
+                self._rollout_stepper = CUDAGraphM7DeepStepper(
+                    stepper_pol,
+                    max_cache_size=stepper_cache_sz,
+                    backend=stepper_backend,
+                    autocast_dtype=ac_dt,
+                )
+                shared_pool = self._rollout_stepper.cache._resolve_graph_pool(self.device)
+                self._pre_rollout_stepper = CUDAGraphM7DeepStepper(
+                    stepper_pol,
+                    max_cache_size=2,
+                    backend=stepper_backend,
+                    autocast_dtype=ac_dt,
+                    graph_pool=shared_pool,
+                )
+            else:
+                self._rollout_stepper = CUDAGraphM6Stepper(
+                    stepper_pol,
+                    max_cache_size=stepper_cache_sz,
+                    backend=stepper_backend,
+                    autocast_dtype=ac_dt,
+                )
 
         # Calibrated logit offset so resolve_rloo_v2_std starts at cfg.sigma_init without mutating weights
         span = float(cfg.sigma_max) - float(cfg.sigma_min)
@@ -2300,6 +2368,18 @@ class RLOOV2Trainer:
         self._full_eval_done: set[int] = set()
         self._elapsed_offset_s: float = 0.0
         self._t_start: float = time.perf_counter()
+        self._stop_requested: bool = False
+        self._stop_signal: Optional[int] = None
+
+    def request_stop(self, signum: Optional[int] = None) -> None:
+        """Request graceful preemption stop at the next safe checkpoint boundary (signal-handler safe)."""
+        self._stop_requested = True
+        if signum is not None:
+            self._stop_signal = int(signum)
+
+    def _check_preempt(self) -> None:
+        if self._stop_requested:
+            raise _PreemptedStop()
 
     def _resolve_std(self, log_std: torch.Tensor) -> torch.Tensor:
         """Map policy `log_std_phys` smoothly into `[sigma_min, sigma_max]` centered at `sigma_init`."""
@@ -2606,6 +2686,7 @@ class RLOOV2Trainer:
         tr_l: list[torch.Tensor] = []
 
         for t_i in range(t_total):
+            self._check_preempt()
             k_abs = k0 + t_i
             obs_t = hflash_observe(batch_cf, state_cf, k_abs, units="normalized", unpaired=unpaired_obs)
             obs_t_m = _mask_obs_cf(obs_t)
@@ -2775,6 +2856,57 @@ class RLOOV2Trainer:
         t0_roll = time.perf_counter()
         was_train = self.model.training
         self.model.eval()
+        try:
+            return self._rollout_crn_group_body(
+                batch,
+                state,
+                step_idx=step_idx,
+                prehistory_steps=prehistory_steps,
+                prehistory_mode=prehistory_mode,
+                prior_mode=prior_mode,
+                quiet=quiet,
+                unit_quiet_mask=unit_quiet_mask,
+                dual_control_mode=dual_control_mode,
+                domain=domain,
+                family=family,
+                env_seed=env_seed,
+                wired=wired,
+                event_centered_window=event_centered_window,
+                generator=generator,
+                t0_roll=t0_roll,
+            )
+        finally:
+            if was_train:
+                self.model.train()
+
+    def _rollout_crn_group_body(
+        self,
+        batch: ProcessBatch,
+        state: SimState,
+        *,
+        step_idx: int,
+        prehistory_steps: int,
+        prehistory_mode: Literal["auto", "none", "pi", "confounded_pi", "prbs", "policy", "warm_natural", "quiet_calm"],
+        prior_mode: str,
+        quiet: bool,
+        unit_quiet_mask: Optional[torch.Tensor],
+        dual_control_mode: str,
+        domain: str,
+        family: str,
+        env_seed: Optional[int],
+        wired: bool,
+        event_centered_window: bool,
+        generator: Optional[torch.Generator],
+        t0_roll: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cfg, dev = self.cfg, self.device
+        G, t_bptt, t_tail = int(cfg.group_size), int(cfg.t_bptt), int(cfg.t_tail)
+        k0 = 0 if prehistory_mode == "none" else max(0, int(prehistory_steps))
+        sim_dev = batch.device
+        u_base, C, M = int(batch.n), int(batch.ncv), int(batch.nmv)
+        bg = u_base * G
+        fp64 = dev.type == "cpu"
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
 
         if generator is None:
             gen_seed = ((int(cfg.seed) * 1000003) ^ (int(step_idx) * 104729) ^ 0x524C5632) & 0x7FFFFFFF
@@ -2826,6 +2958,8 @@ class RLOOV2Trainer:
         stepper = self._rollout_stepper
         if stepper is not None:
             stepper.cache.validate_params_or_invalidate()
+        if self._pre_rollout_stepper is not None:
+            self._pre_rollout_stepper.cache.validate_params_or_invalidate()
         if use_bucket:
             c_buck, m_buck = resolve_shape_bucket(
                 C, M, buckets=DEFAULT_SHAPE_BUCKETS, compact_ms=batch_compact_ms
@@ -2920,17 +3054,21 @@ class RLOOV2Trainer:
             pre_fb = PreallocatedRolloutFrameBuffer(k0, u_base, seq_frame_specs, device=dev)
 
         # Prehistory rollout on `U_base` base units before CRN fork cloning.
-        # Reserve `CUDAGraphM6Stepper` cache slots strictly for `seg_spec` (`t_bptt + t_tail`) when
-        # `pre_spec != seg_spec` so tiny `u_base` prefix shapes never evict canonical Seg-1/2 graphs!
-        use_pre_stepper = (stepper is not None) and (
-            (not use_bucket) or (pre_spec == seg_spec)
+        # Reserve `self._rollout_stepper` cache slots strictly for `seg_spec` (`t_bptt + t_tail`) when
+        # `pre_spec != seg_spec`, routing M7Deep prehistory through `self._pre_rollout_stepper` (shared pool).
+        pre_stepper = (
+            stepper
+            if ((stepper is not None) and ((not use_bucket) or (pre_spec == seg_spec)))
+            else self._pre_rollout_stepper
         )
+        use_pre_stepper = pre_stepper is not None
         pre_eager_pol: M6Policy = (
             self._rollout_bf16_model
             if (self._rollout_bf16_model is not None)
             else self.model
         )
         for k in range(k0):
+            self._check_preempt()
             obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=pre_obs_unpaired)
             obs_k_m = _mask_obs_u(obs_k)
             if use_fast_rollout:
@@ -2959,18 +3097,18 @@ class RLOOV2Trainer:
             else:
                 step_args_k = feats_7
 
-            if use_pre_stepper and stepper is not None:
+            if use_pre_stepper and pre_stepper is not None:
                 st_in_k = (
                     _cast_seq_inputs_for_model(self._rollout_bf16_model, step_args_k)
                     if self._rollout_bf16_model is not None
                     else step_args_k
                 )
                 if k == 0:
-                    op = stepper.step(
+                    op = pre_stepper.step(
                         *st_in_k, state=None, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
                     )
                 else:
-                    op = stepper.step(
+                    op = pre_stepper.step(
                         *st_in_k, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
                     )
             else:
@@ -3016,8 +3154,8 @@ class RLOOV2Trainer:
             )
 
         if k0 > 0:
-            if use_pre_stepper and stepper is not None:
-                pol_st = stepper.export_state(clone=True)
+            if use_pre_stepper and pre_stepper is not None:
+                pol_st = pre_stepper.export_state(clone=True)
                 if use_bucket and pre_spec is not None and pol_st is not None and (not pre_spec.is_exact):
                     pol_st = unpad_m6_state(pol_st, pre_spec, compact_ms=batch_compact_ms)  # type: ignore[arg-type]
             if use_fast_rollout:
@@ -3144,6 +3282,7 @@ class RLOOV2Trainer:
         seg_slice_out = bool(use_bucket and seg_spec is not None and not seg_spec.is_exact)
 
         for t_i in range(t_bptt):
+            self._check_preempt()
             k_abs = k0 + t_i
             obs_t = hflash_observe(batch_g, state_g, k_abs, units="normalized", unpaired=unpaired_obs)
             obs_t_m = _mask_obs_g(obs_t)
@@ -3288,6 +3427,7 @@ class RLOOV2Trainer:
         tal_l: list[torch.Tensor] = []
         ttr_l: list[torch.Tensor] = []
         for t_ti in range(t_tail):
+            self._check_preempt()
             k_abs = k0 + t_bptt + t_ti
             obs_t = hflash_observe(batch_g, state_g, k_abs, units="normalized", unpaired=unpaired_obs)
             obs_t_m = _mask_obs_g(obs_t)
@@ -3555,9 +3695,6 @@ class RLOOV2Trainer:
                 "r_surv": rloo_out.r_surv.reshape(bg, t_bptt).detach().cpu(),
             }
 
-        if was_train:
-            self.model.train()
-
         sim_ticks = int(u_base * k0 + bg * (t_bptt + t_tail) + cf_sim_ticks)
         stats: dict[str, Any] = {
             "domain": str(domain),
@@ -3711,6 +3848,11 @@ class RLOOV2Trainer:
     @torch.no_grad()
     def evaluate_anchor_loss(self, rollout: Mapping[str, Any]) -> float:
         """Evaluate exact no-grad `compute_delta_box_anchor_loss` against the active/quiet reference anchor(s)."""
+        with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
+            return self._evaluate_anchor_loss_impl(rollout)
+
+    @torch.no_grad()
+    def _evaluate_anchor_loss_impl(self, rollout: Mapping[str, Any]) -> float:
         cfg, dev = self.cfg, self.device
         u_base, G, k0 = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"])
         prefix = rollout.get("prefix")
@@ -3833,6 +3975,14 @@ class RLOOV2Trainer:
         across all `K` diverse rollouts sequentially (ZERO extra peak GPU VRAM!) before taking
         one unified optimizer step per PPO epoch, eliminating cross-domain step shock.
         """
+        with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
+            return self._step_update_multi_impl(rollouts, lr_now=lr_now)
+
+    def _step_update_multi_impl(
+        self,
+        rollouts: Sequence[Mapping[str, Any]],
+        lr_now: Optional[float] = None,
+    ) -> dict[str, Any]:
         if not rollouts:
             raise ValueError("step_update_multi requires at least one rollout")
         cfg, dev = self.cfg, self.device
@@ -4516,10 +4666,12 @@ class RLOOV2Trainer:
         step_sim_ticks = 0
 
         for sub_i in range(k_acc):
+            self._check_preempt()
             draw_idx = step_i * k_acc + sub_i
             t_e0 = time.perf_counter()
             batch, state, bmeta = self._sample_and_build_batch(draw_idx, prefetcher=prefetcher)
             t_env_s += time.perf_counter() - t_e0
+            self._check_preempt()
 
             rollout, rstats = self._rollout_crn_group(
                 batch,
@@ -4542,6 +4694,7 @@ class RLOOV2Trainer:
             rollouts.append(rollout)
             rstats_list.append(rstats)
 
+        self._check_preempt()
         self.cum_sim_ticks += step_sim_ticks
         ustats = self.step_update(rollouts[0], lr_now=lr_now) if k_acc == 1 else self.step_update_multi(rollouts, lr_now=lr_now)
 
@@ -4770,10 +4923,6 @@ class RLOOV2Trainer:
             "train_cfg": self.cfg.to_dict(),
             "init_meta": self.init_meta,
         }
-        if self.active_anchor_model is not None:
-            last_payload["active_anchor_policy_state_dict"] = self.active_anchor_model.state_dict()
-            last_payload["anchor_ema_steps_since_refresh"] = int(self._anchor_ema_steps_since_refresh)
-            last_payload["anchor_ema_refresh_count"] = int(self._anchor_ema_refresh_count)
         if self.is_m7_deep:
             doc["m7_deep_cfg"] = self.m6_cfg.to_dict()
         else:
@@ -4864,6 +5013,8 @@ class RLOOV2Trainer:
             self._py_rng.setstate(ck["py_rng_state"])
         if self._rollout_stepper is not None:
             self._rollout_stepper.reset()
+        if self._pre_rollout_stepper is not None:
+            self._pre_rollout_stepper.reset()
         if self._bucket_pool is not None:
             self._bucket_pool.clear()
 
@@ -4873,6 +5024,8 @@ class RLOOV2Trainer:
         r_path = self._resolve_resume_path()
         if r_path is not None:
             self.load_checkpoint(r_path)
+            _trim_jsonl_after_step(self.metrics_path, self.completed_step)
+            _trim_jsonl_after_step(self.eval_history_path, self.completed_step)
             print(f"[m6:rloo-v2] resumed from {r_path} at step {self.completed_step}", flush=True)
 
         total_steps = int(cfg.steps)
@@ -4887,10 +5040,23 @@ class RLOOV2Trainer:
             else None
         )
 
+        prev_sigterm: Any = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+            def _handle_sigterm(signum: int, _frame: Any) -> None:
+                self.request_stop(signum)
+
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+
         self._t_start = time.perf_counter()
         last_row: dict[str, Any] = {}
+        last_saved_step: int = int(self.completed_step)
         try:
             for step in range(self.completed_step + 1, total_steps + 1):
+                if self._stop_requested:
+                    break
                 if prefetcher is not None:
                     k_acc = max(1, int(cfg.grad_accum_batches))
                     base_draw = (step - 1) * k_acc
@@ -4906,7 +5072,15 @@ class RLOOV2Trainer:
                             p_steps, _ = _resolve_ticket_build_steps(nxt_i, tk, cfg)
                             prefetcher.submit(SearchTicket(**{**asdict(tk), "prehistory_steps": 0}), steps=p_steps)
 
-                row = self.train_step(step, prefetcher=prefetcher)
+                try:
+                    row = self.train_step(step, prefetcher=prefetcher)
+                except _PreemptedStop:
+                    print(
+                        f"[m6:rloo-v2] SIGTERM received mid-rollout (step {step}); "
+                        f"aborting before update to save clean checkpoint @ step {self.completed_step}",
+                        flush=True,
+                    )
+                    break
                 self.completed_step = step
 
                 kles_s = " kles=1" if row.get("kl_early_stop") else ""
@@ -4930,6 +5104,19 @@ class RLOOV2Trainer:
                     flush=True,
                 )
 
+                if self._stop_requested:
+                    with self.metrics_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(_clean_metric_json(row), allow_nan=False) + "\n")
+                        fh.flush()
+                    last_row = row
+                    self.save_checkpoint(step)
+                    last_saved_step = step
+                    print(
+                        f"[m6:rloo-v2] SIGTERM received; saved clean checkpoint @ step {step} and exiting",
+                        flush=True,
+                    )
+                    break
+
                 need_save = (
                     (int(cfg.save_every) > 0 and step % int(cfg.save_every) == 0)
                     or step == total_steps
@@ -4937,6 +5124,7 @@ class RLOOV2Trainer:
                 )
                 if need_save:
                     self.save_checkpoint(step)
+                    last_saved_step = step
 
                 t_ev = 0.0
                 if cfg.eval_mode == "full_720":
@@ -4958,9 +5146,21 @@ class RLOOV2Trainer:
                     fh.flush()
                 last_row = row
 
-            if self.completed_step > 0:
+                if self._stop_requested:
+                    self.save_checkpoint(step)
+                    last_saved_step = step
+                    print(
+                        f"[m6:rloo-v2] SIGTERM received during eval; saved clean checkpoint @ step {step} and exiting",
+                        flush=True,
+                    )
+                    break
+
+            if self.completed_step > 0 and self.completed_step != last_saved_step:
                 self.save_checkpoint(self.completed_step)
+                last_saved_step = int(self.completed_step)
         finally:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
             if prefetcher is not None:
                 prefetcher.close()
 
@@ -4968,6 +5168,8 @@ class RLOOV2Trainer:
             "completed_step": int(self.completed_step),
             "phase": "phase2",
             "algo": "rloo_v2",
+            "preempted": bool(self._stop_requested),
+            "stop_signal": self._stop_signal,
             "best_screen_score": (float(self.best_screen_score) if self.best_screen_step > 0 else None),
             "best_screen_step": int(self.best_screen_step),
             "best_full720_score": (float(self.best_full720_score) if self.best_full720_step > 0 else None),
