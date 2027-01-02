@@ -510,12 +510,13 @@ def test_m62_softmax_sink_n48_scale_invariance_and_dual_slots() -> None:
     assert loss_sel.requires_grad and metrics_sel["sel_bce"] > 0.0
 
     # Direct module-level 48x48 check on CoupledGraphBlock._spatial_and_ffn and GaplessEdgePipeM6._finish_edge_pipe:
-    # Drive z_c2m = +3.0 on CV0 and -2.5 on CV1..47 directly through the real module weights and verify output ratio!
+    # Drive z_c2m = +3.0 on CV0 and -2.5 on CV1..47 directly through `sel_c2m.weight` (without prior monopoly) and verify output ratio!
     blk = pol_sm.blocks[0]
     with torch.no_grad():
+        s_rms_half = float(cfg_sm.d_edge * 0.5) ** 0.5
         blk.sel_c2m.weight.zero_()
-        blk.sel_c2m.bias.fill_(-2.5)
-        blk.sel_prior_c2m.fill_(5.5)  # has_prior=1 on CV0 -> z=+3.0; has_prior=0 on CV1..47 -> z=-2.5
+        blk.sel_c2m.weight[0, 1] = 2.75 / s_rms_half
+        blk.sel_c2m.bias.fill_(0.25)  # e[...,1]=+1 on CV0 -> z=+3.0; e[...,1]=-1 on CV1..47 -> z=-2.5
         blk.out_proj.weight.zero_()
         blk.ffn_down.weight.zero_()
         blk.msg_m2c_out.weight.zero_()
@@ -528,9 +529,10 @@ def test_m62_softmax_sink_n48_scale_invariance_and_dual_slots() -> None:
 
         # Build 48x48 input where CV0 has signal +1 on dim 0 and CV1..47 have distractor -1 on dim 0
         e_cm = torch.zeros(1, N, N, cfg_sm.d_edge)
-        e_cm[..., 0] = 1.0  # RMSNorm(e_cm)[..., 0] == sqrt(d_edge) identically across all edges
+        e_cm[..., 0] = 1.0      # RMSNorm(e_cm)[..., 0] == sqrt(d_edge/2) identically across all edges
+        e_cm[:, 0, :, 1] = 1.0  # coupled CV0
+        e_cm[:, 1:N, :, 1] = -1.0  # 47 unrelated distractor CVs
         hp = torch.zeros(1, N, N)
-        hp[:, 0, :] = 1.0
         cv_m = torch.ones(1, N)
         mm_s = torch.ones(1, N)
         ws = torch.ones(1, N)
@@ -539,8 +541,8 @@ def test_m62_softmax_sink_n48_scale_invariance_and_dual_slots() -> None:
         x_in[:, 0, 0] = 1.0          # coupled CV0
         x_in[:, 1:N, 0] = -1.0       # 47 unrelated distractor CVs
         x_out = blk._spatial_and_ffn(x_in, e_cm, hp, cv_m, mm_s, ws, on, klm, inv_c, inv_m, log_n)
-        # Expected MV output on dim 0 = (w_cv0 - w_unrel_total) * sqrt(d_edge) * sqrt(d_ch)
-        scale_norm = float(torch.sqrt(torch.tensor(float(cfg_sm.d_edge * cfg_sm.d_ch))).item())
+        # Expected MV output on dim 0 = (w_cv0 - w_unrel_total) * sqrt(d_edge / 2) * sqrt(d_ch)
+        scale_norm = float(torch.sqrt(torch.tensor(float(cfg_sm.d_edge) * 0.5 * float(cfg_sm.d_ch))).item())
         mv_val = float(x_out[0, N, 0].item()) / scale_norm
         assert mv_val > (0.70 - 0.15), f"Direct 48x48 CoupledGraphBlock softmax_sink net signal={mv_val:.4f} <= 0.55"
 
