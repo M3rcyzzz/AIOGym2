@@ -36,6 +36,7 @@ if _REPO_ROOT not in sys.path:
 import numpy as np
 import torch
 
+from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER,
     DEV_DIAG_SUITES,
@@ -47,6 +48,8 @@ from aio.m4.dev_diag_720 import (
     freeze_dev_diag_pack,
     verify_dev_diag_disjointness,
 )
+from aio.m4.m5_controller import compute_public_write_auth_and_clip
+from aio.wired_linear import calm_free_response_wired_linear
 from hflash.bench.audit import audit_suite_anchors
 from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import BENCH_VERSION, compute_tau_floor, dumps_strict
@@ -62,7 +65,13 @@ from hflash.control.oracle import (
 from hflash.core.step import observe, reset, step, step_pure
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
-from hflash.wiring import ROLE_BUILT_IN_SP, ROLE_OUTER_PI_SP, compute_write_point_geometry
+from hflash.wiring import (
+    FALLBACK_FIELD_LOCAL_MANUAL,
+    IN_FLIGHT_UNCONFIRMED,
+    ROLE_BUILT_IN_SP,
+    ROLE_OUTER_PI_SP,
+    compute_write_point_geometry,
+)
 
 SCHEMA_VERSION: str = "aio-dev-bench-refs/1.0"
 BLIND_PRIMARY_ARMS: tuple[str, ...] = ("real_history", "no_probe", "allow_probe")
@@ -111,6 +120,8 @@ class WiredExactDMC:
 
     @torch.no_grad()
     def _calm_free(self, fz: ProcessBatch, st: SimState, k: int, H: int) -> torch.Tensor:
+        if len(fz.mech_groups) == 0 and fz.wiring_spec is not None and fz.nseg == 1:
+            return calm_free_response_wired_linear(fz, st, k, H)
         zero_a = torch.zeros(fz.n, fz.nmv, dtype=fz.dtype, device=fz.device)
         s = st.clone()
         ys: list[torch.Tensor] = []
@@ -211,32 +222,51 @@ class WiredExactDMC:
         wp_slew = wp["wp_slew_nom_norm"].clamp_min(1e-9)
         w = batch.wiring_spec
         assert w is not None and state.wiring_state is not None
-        is_sp = (w.role_id.to(dev) == ROLE_OUTER_PI_SP) | (w.role_id.to(dev) == ROLE_BUILT_IN_SP)
-        wp_pos = torch.where(is_sp, state.wiring_state.effective_sp.to(dt), state.u.to(dt))
+        ws = state.wiring_state
+        mvm_b = c["mvm"] > 0.5
+        role_d = w.role_id.to(dev)
+        is_outer = (role_d == ROLE_OUTER_PI_SP) & mvm_b
+        is_sp = is_outer | ((role_d == ROLE_BUILT_IN_SP) & mvm_b)
+        wp_pos = torch.where(is_sp, ws.effective_sp.to(dt), ws.drive_cmd.to(dt))
         stick_mv, slew_mult = _active_actuator_faults(fz)
-        auth_mask = (c["mvm"] > 0.5) & (~stick_mv)
+        ifp = w.in_flight_policy_id.to(dev)
+        remote_auth = ws.remote_auth.to(dev, dtype=torch.bool)
+        local_manual = ws.local_manual.to(dev, dtype=torch.bool)
+        auth_mask = mvm_b & (~stick_mv) & (ifp != IN_FLIGHT_UNCONFIRMED) & remote_auth & (~local_manual)
         if w.auth_schedule is not None:
             rev, man = w.auth_schedule.state_at(k)
             auth_mask = auth_mask & (~(rev | man).to(dev))
 
+        in_local_manual = local_manual | ((~remote_auth) & (w.fallback_id.to(dev) == FALLBACK_FIELD_LOCAL_MANUAL))
+        inner_pi_active = is_outer & (~in_local_manual)
+        cv_closed = torch.zeros((batch.n, batch.ncv), dtype=torch.bool, device=dev)
+        if batch.ncv > 0:
+            pv_raw = w.inner_pv_idx.to(dev)
+            valid_pi = inner_pi_active & (pv_raw >= 0) & (pv_raw < batch.ncv)
+            pv_safe = pv_raw.clamp(0, batch.ncv - 1)
+            cv_closed_cnt = torch.zeros((batch.n, batch.ncv), dtype=torch.long, device=dev)
+            cv_closed_cnt.scatter_add_(1, pv_safe, valid_pi.to(torch.long))
+            cv_closed = cv_closed_cnt > 0
+
         eff_h = (
-            effective_horizon(fz, self.horizon, seg=0, margin=24, max_horizon=96)
+            effective_horizon(fz, self.horizon, seg=0, margin=24, max_horizon=160)
             if self.auto_horizon
             else self.horizon
         )
         y_free = self._calm_free(fz, state, k, eff_h)
-        sig = (seg.clone(), auth_mask.clone())
+        sig = (seg.clone(), auth_mask.clone(), cv_closed.clone())
         need_ref = (
             self._solver is None
             or self._last_sig is None
             or self._eff_h != eff_h
             or not bool((sig[0] == self._last_sig[0]).all())
             or not bool((sig[1] == self._last_sig[1]).all())
+            or not bool((sig[2] == self._last_sig[2]).all())
             or (k - self._last_k) >= self.relinearize_every
         )
         if need_ref:
             S = self._wired_sr(fz, state, k, eff_h, y_free, wp_pos, wp_lo, wp_hi, wp_slew, auth_mask)
-            integ = (c["integ"] > 0) & (c["prc"] > 0)
+            integ = (c["integ"] > 0) & (c["prc"] > 0) & (~cv_closed)
             zwr = (scale / bandf) * c["prc"]
             self._solver = DMCSolver(
                 S,
@@ -260,6 +290,7 @@ class WiredExactDMC:
         z_hi_rel = ((t_now["hi"] - tgt) / scale) * c["zon"]
         u_lo_rel = ((wp_lo - wp_pos) / wp_slew) * auth_mask.to(dt)
         u_hi_rel = ((wp_hi - wp_pos) / wp_slew) * auth_mask.to(dt)
+        slew_scale_eff = torch.where(is_outer, torch.ones_like(slew_mult), slew_mult)
         du0 = self._solver.solve(
             y_free_rel,
             y_target=torch.zeros_like(tgt),
@@ -272,12 +303,52 @@ class WiredExactDMC:
             u_lo_rel=u_lo_rel,
             u_hi_rel=u_hi_rel,
             mv_mask=auth_mask.to(dt),
-            slew_scale=slew_mult,
+            slew_scale=slew_scale_eff,
         )
         a_canon = du0.clamp(-1.0, 1.0) * auth_mask.to(dt)
         if batch.mv_perm is not None:
             return permute_action(a_canon, batch.mv_perm)
         return a_canon
+
+
+class _WiredVolterraOracleM2:
+    """Strictly-causal adapter around `AdaptiveCausalOracleM2(wired_closed_loop=True)` for wired ref building."""
+
+    PRIVILEGED: bool = True
+    CAUSAL: bool = True
+
+    def __init__(
+        self,
+        *,
+        horizon: int = 80,
+        replan_every: int = 2,
+        nonlinear_move_suppression: float = 3.0,
+        zone_backoff: float = 0.20,
+    ) -> None:
+        self._ora = AdaptiveCausalOracleM2(
+            horizon=int(horizon),
+            replan_every=int(replan_every),
+            fast_linear_kernels=True,
+            wired_closed_loop=True,
+            nonlinear_move_suppression=float(nonlinear_move_suppression),
+            zone_backoff=float(zone_backoff),
+        )
+        self._s_sign: Optional[torch.Tensor] = None
+
+    def reset(self, batch: ProcessBatch) -> None:
+        self._ora.reset(batch)
+        self._s_sign = torch.ones((batch.n, batch.nmv), dtype=torch.float32, device=batch.device)
+
+    @torch.no_grad()
+    def act(self, batch: ProcessBatch, state: SimState, k: int, obs: Any) -> torch.Tensor:
+        if self._s_sign is None:
+            self.reset(batch)
+        assert self._s_sign is not None
+        mv_mask = obs["mv_mask"]
+        mm_t = mv_mask if isinstance(mv_mask, torch.Tensor) else torch.as_tensor(mv_mask, device=batch.device)
+        a_raw, _ = self._ora.query(batch, state, int(k), self._s_sign, mm_t.to(device=batch.device, dtype=torch.float32))
+        _, a_clip = compute_public_write_auth_and_clip(obs, a_raw, device=batch.device, unbatched=False, use_fp64=True)
+        return a_clip.to(device=batch.device, dtype=batch.dtype)
 
 
 @torch.no_grad()
@@ -417,6 +488,14 @@ def _build_candidate_ctl(cand_name: str, sub_batch: ProcessBatch) -> tuple[Any, 
         return WiredExactDMC(horizon=60, move_suppression=6.0, zone_backoff=0.10, relinearize_every=24, auto_horizon=False), True
     if cand_name == "wired_exact_m20":
         return WiredExactDMC(horizon=80, move_suppression=20.0, zone_backoff=0.10, relinearize_every=30, auto_horizon=False), True
+    if cand_name == "wired_volterra_m3":
+        return _WiredVolterraOracleM2(horizon=80, replan_every=2, nonlinear_move_suppression=3.0), True
+    if cand_name == "wired_volterra_m20":
+        return _WiredVolterraOracleM2(horizon=160, replan_every=2, nonlinear_move_suppression=20.0), True
+    if cand_name == "wired_volterra_heavy":
+        return _WiredVolterraOracleM2(horizon=160, replan_every=2, nonlinear_move_suppression=1000.0), True
+    if cand_name == "wired_volterra_ultra":
+        return _WiredVolterraOracleM2(horizon=160, replan_every=2, nonlinear_move_suppression=5000.0), True
     raise ValueError(f"Unknown candidate {cand_name!r}")
 
 
@@ -765,6 +844,10 @@ def build_mode_refs(
                 "wired_exact_m2",
                 "wired_exact_m6",
                 "wired_exact_m20",
+                "wired_volterra_m3",
+                "wired_volterra_m20",
+                "wired_volterra_heavy",
+                "wired_volterra_ultra",
             ]
             suite_cands[sname] = cands
             _SHARED_CTX[sname] = dict(batch=b, unpaired=False)
