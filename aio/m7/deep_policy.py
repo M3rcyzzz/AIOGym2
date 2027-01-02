@@ -45,8 +45,11 @@ from aio.dense_apc import RMSNorm
 from aio.m2_net import DEFAULT_LAG_BINS_M2, _swap_mv_slots, resolve_lag_bins
 from aio.m6.edge_pipe_v2 import (
     DEFAULT_REV_LAGS,
+    VALID_EDGE_PRIOR_MODES,
+    _SOFTMAX_SINK_INIT_PRIOR,
     BiCausalEdgePipeState,
     BiCausalNormEdgePipe,
+    apply_edge_prior_logit,
     build_haar_lag_basis,
 )
 from aio.m6.latent_coord_v2 import (
@@ -147,6 +150,7 @@ class M7DeepConfig:
     obs_version: str = "clean_v2"
     action_space: str = "box_v2"
     edge_gate_mode: str = "softmax_sink"
+    edge_prior_mode: str = "soft_or"
     phys_log_n: bool = True
     skip_cv_tail: bool = True
     use_cascaded_ms: bool = True
@@ -193,6 +197,11 @@ class M7DeepConfig:
         if eg_m not in VALID_EDGE_GATE_MODES:
             raise ValueError(
                 f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; expected one of {VALID_EDGE_GATE_MODES}"
+            )
+        ep_pr = str(self.edge_prior_mode).strip()
+        if ep_pr not in VALID_EDGE_PRIOR_MODES:
+            raise ValueError(
+                f"Unsupported edge_prior_mode={self.edge_prior_mode!r}; expected one of {VALID_EDGE_PRIOR_MODES}"
             )
 
         b_lin = float(self.box_v2_linear)
@@ -241,6 +250,7 @@ class M7DeepConfig:
         object.__setattr__(self, "obs_version", obs_v)
         object.__setattr__(self, "action_space", act_s)
         object.__setattr__(self, "edge_gate_mode", eg_m)
+        object.__setattr__(self, "edge_prior_mode", ep_pr)
         object.__setattr__(self, "phys_log_n", bool(self.phys_log_n))
         object.__setattr__(self, "skip_cv_tail", bool(self.skip_cv_tail))
         object.__setattr__(self, "use_cascaded_ms", bool(self.use_cascaded_ms))
@@ -293,6 +303,8 @@ class M7DeepConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> "M7DeepConfig":
         valid = cls.__dataclass_fields__.keys()
         kw = {k: data[k] for k in valid if k in data}
+        if "edge_prior_mode" not in kw:
+            kw["edge_prior_mode"] = "additive"
         if "rev_lags" in kw and kw["rev_lags"] is not None:
             kw["rev_lags"] = tuple(int(x) for x in kw["rev_lags"])
         return cls(**kw)
@@ -512,6 +524,7 @@ class DeepCoupledGraphBlock(nn.Module):
         temp_window: int = 128,
         selective_graph: bool = True,
         edge_gate_mode: str = "softmax_sink",
+        edge_prior_mode: str = "soft_or",
         use_two_hop: bool = True,
         has_cv_tail: bool = True,
     ) -> None:
@@ -522,6 +535,7 @@ class DeepCoupledGraphBlock(nn.Module):
         self.head_dim = self.d_ch // self.n_heads
         self.selective_graph = bool(selective_graph)
         self.edge_gate_mode = str(edge_gate_mode)
+        self.edge_prior_mode = str(edge_prior_mode)
         self.has_cv_tail = bool(has_cv_tail)
         res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
 
@@ -574,16 +588,18 @@ class DeepCoupledGraphBlock(nn.Module):
 
         if self.selective_graph:
             null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
+            use_soft_or = self.edge_gate_mode == "softmax_sink" and self.edge_prior_mode == "soft_or"
+            prior_init = _SOFTMAX_SINK_INIT_PRIOR if use_soft_or else 5.5
             self.sel_c2m: Optional[nn.Linear] = nn.Linear(self.d_edge, 1, bias=True)
             nn.init.normal_(self.sel_c2m.weight, std=0.02)
             nn.init.constant_(self.sel_c2m.bias, -3.5)
-            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
             self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
             if self.has_cv_tail:
                 self.sel_m2c: Optional[nn.Linear] = nn.Linear(self.d_edge, 1, bias=True)
                 nn.init.normal_(self.sel_m2c.weight, std=0.02)
                 nn.init.constant_(self.sel_m2c.bias, -3.5)
-                self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+                self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
                 self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
             else:
                 self.sel_m2c = None
@@ -846,9 +862,9 @@ class DeepCoupledGraphBlock(nn.Module):
                     edge_m_f = (cv_mask.float() > 0.5).float()[..., :, None] * (mm_slot.float() > 0.5).float()[
                         ..., None, :
                     ]
-                    z_c2m = (
-                        sel_logits_single(e_unit, w_sel_c, self.sel_c2m.bias.float())
-                        + self.sel_prior_c2m.float() * hp_f
+                    zc_raw = sel_logits_single(e_unit, w_sel_c, self.sel_c2m.bias.float())
+                    z_c2m = apply_edge_prior_logit(
+                        zc_raw, self.sel_prior_c2m, hp_f, self.edge_gate_mode, self.edge_prior_mode
                     )
                     if self.edge_gate_mode == "softmax_sink":
                         log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
@@ -890,8 +906,12 @@ class DeepCoupledGraphBlock(nn.Module):
                 zc_raw, zm_raw = sel_logits_dual(
                     e_unit, w_sel_c, self.sel_c2m.bias.float(), w_sel_m, self.sel_m2c.bias.float()
                 )
-                z_c2m = zc_raw + self.sel_prior_c2m.float() * hp_f
-                z_m2c = zm_raw + self.sel_prior_m2c.float() * hp_f
+                z_c2m = apply_edge_prior_logit(
+                    zc_raw, self.sel_prior_c2m, hp_f, self.edge_gate_mode, self.edge_prior_mode
+                )
+                z_m2c = apply_edge_prior_logit(
+                    zm_raw, self.sel_prior_m2c, hp_f, self.edge_gate_mode, self.edge_prior_mode
+                )
                 if self.edge_gate_mode == "softmax_sink":
                     log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
                     sink_c2m = (self.null_c2m.float() + log_c)[..., None, :].expand(N_bt, 1, Ms)
@@ -1104,6 +1124,7 @@ class M7DeepPolicy(M6Policy):
             slow_gamma=self.cfg.slow_gamma,
             selective_graph=self.cfg.selective_graph,
             edge_gate_mode=self.cfg.edge_gate_mode,
+            edge_prior_mode=self.cfg.edge_prior_mode,
             include_pipe=True,
         )
 
@@ -1121,6 +1142,7 @@ class M7DeepPolicy(M6Policy):
                     temp_window=self.cfg.temp_window,
                     selective_graph=self.cfg.selective_graph,
                     edge_gate_mode=self.cfg.edge_gate_mode,
+                    edge_prior_mode=self.cfg.edge_prior_mode,
                     use_two_hop=self.cfg.use_two_hop,
                     has_cv_tail=(layer_idx < last_li) or (not self.cfg.skip_cv_tail),
                 )
@@ -1432,9 +1454,13 @@ class M7DeepPolicy(M6Policy):
         assert last_blk.sel_c2m.bias is not None
         with torch.amp.autocast(device_type=e_cm.device.type, enabled=False):
             en_f = last_blk.norm_edge(e_cm).float()
-            return (
-                F.linear(en_f, last_blk.sel_c2m.weight.float(), last_blk.sel_c2m.bias.float())[..., 0]
-                + last_blk.sel_prior_c2m.float() * has_prior_slot.float()
+            z_raw = F.linear(en_f, last_blk.sel_c2m.weight.float(), last_blk.sel_c2m.bias.float())[..., 0]
+            return apply_edge_prior_logit(
+                z_raw,
+                last_blk.sel_prior_c2m,
+                has_prior_slot.float(),
+                last_blk.edge_gate_mode,
+                last_blk.edge_prior_mode,
             )
 
     def _deep_readout_compact_core(

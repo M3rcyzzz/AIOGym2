@@ -42,6 +42,11 @@ from aio.m6.curriculum_defs import (
     compute_art3_identifiable_mask, compute_obs_clean_mask, compute_outer_pi_sp_mask, sample_search_ticket,
 )
 from aio.m6.controller import AIOM6PublicController, _policy_arch_version, _policy_model_name
+from aio.m6.edge_pipe_v2 import (
+    VALID_EDGE_PRIOR_MODES,
+    _SOFTMAX_SINK_INIT_PRIOR,
+    migrate_legacy_softor_sel_priors,
+)
 from aio.m6.gauge_aug import (
     DEFAULT_GAUGE_AUG_PROB, apply_gauge_to_obs, gauge_action_to_sim, resolve_student_prev_act_gauge,
     sample_gauge_aug, scale_sr_targets_for_gauge, sim_action_to_gauge,
@@ -316,6 +321,7 @@ class M6TrainConfig:
     obs_version: Optional[Literal["m2_legacy", "clean_v2", "clean_v3"]] = None
     action_space: Optional[Literal["slew_v1", "box_v2"]] = None
     edge_gate_mode: Optional[Literal["sigmoid_sq", "softmax_sink"]] = None
+    edge_prior_mode: Optional[Literal["soft_or", "additive"]] = None
     use_latent_coord_v2: bool = False
     edge_pipe_mode: Literal["gapless", "bicausal_bridge", "bicausal"] = "gapless"
     single_slot_mv: bool = False
@@ -514,6 +520,8 @@ class M6TrainConfig:
             self.action_space = "box_v2" if is_m7d else "slew_v1"
         if self.edge_gate_mode is None:
             self.edge_gate_mode = "softmax_sink" if is_m7d else "sigmoid_sq"
+        if self.edge_prior_mode is None:
+            self.edge_prior_mode = "soft_or" if str(self.edge_gate_mode) == "softmax_sink" else "additive"
         if self.edge_phys_log_n is None:
             self.edge_phys_log_n = True if is_m7d else False
         if self.stage not in ("all", "phase1", "phase2"):
@@ -669,6 +677,8 @@ class M6TrainConfig:
             raise ValueError(f"Unsupported action_space={self.action_space!r}; valid: {VALID_ACTION_SPACES}")
         if str(self.edge_gate_mode) not in VALID_EDGE_GATE_MODES:
             raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; valid: {VALID_EDGE_GATE_MODES}")
+        if str(self.edge_prior_mode) not in VALID_EDGE_PRIOR_MODES:
+            raise ValueError(f"Unsupported edge_prior_mode={self.edge_prior_mode!r}; valid: {VALID_EDGE_PRIOR_MODES}")
         self.use_latent_coord_v2 = bool(self.use_latent_coord_v2)
         ep_m = str(self.edge_pipe_mode).strip()
         if ep_m not in VALID_EDGE_PIPE_MODES:
@@ -731,6 +741,7 @@ class M6TrainConfig:
             obs_version=str(self.obs_version),
             action_space=str(self.action_space),
             edge_gate_mode=str(self.edge_gate_mode),
+            edge_prior_mode=str(self.edge_prior_mode),
             phys_log_n=bool(self.edge_phys_log_n),
             use_latent_coord_v2=bool(self.use_latent_coord_v2),
             edge_pipe_mode=str(self.edge_pipe_mode),
@@ -745,6 +756,7 @@ class M6TrainConfig:
             "obs_version": str(self.obs_version),
             "action_space": str(self.action_space),
             "edge_gate_mode": str(self.edge_gate_mode),
+            "edge_prior_mode": str(self.edge_prior_mode),
             "phys_log_n": bool(self.edge_phys_log_n),
             "single_slot_mv": bool(self.single_slot_mv),
         }
@@ -2113,13 +2125,22 @@ class M6Trainer:
             p_init = Path(cfg.init_from).expanduser()
             if not p_init.is_file():
                 raise FileNotFoundError(f"init_from checkpoint not found: {p_init}")
+            src_prior_mode: Optional[str] = None
             try:
-                sd = load_deploy_checkpoint(p_init, device=self.device)[0].state_dict()
+                loaded_init_pol, _ = load_deploy_checkpoint(p_init, device=self.device)
+                sd = loaded_init_pol.state_dict()
+                src_prior_mode = str(getattr(loaded_init_pol.cfg, "edge_prior_mode", "additive"))
             except Exception:
                 raw = torch.load(p_init, map_location="cpu", weights_only=False)
                 raw_sd = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw["state_dict"]
                 sd = {str(k).replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in raw_sd.items()}
                 init_aux_sd = raw.get("aux_heads_state_dict")
+                raw_cfg = raw.get("m7_deep_cfg") or raw.get("m6_cfg") or raw.get("config")
+                src_prior_mode = (
+                    str(raw_cfg.get("edge_prior_mode", "additive"))
+                    if isinstance(raw_cfg, Mapping)
+                    else "additive"
+                )
             allow_zero_init_missing = (not self.is_m7_deep) and (
                 self.m6_cfg.selective_graph
                 or getattr(self.m6_cfg, "use_latent_coord_v2", False)
@@ -2143,6 +2164,12 @@ class M6Trainer:
             else:
                 self.policy.load_state_dict(sd, strict=True)
                 missing_set = set()
+            n_migrated = migrate_legacy_softor_sel_priors(self.policy, src_prior_mode=src_prior_mode)
+            if n_migrated > 0:
+                print(
+                    f"[m6] migrated {n_migrated} legacy sel_prior params -> {_SOFTMAX_SINK_INIT_PRIOR:.2f}",
+                    flush=True,
+                )
             matched_params = sum(p.numel() for k, p in self.policy.named_parameters() if k not in missing_set)
             newly_init_params = sum(p.numel() for k, p in self.policy.named_parameters() if k in missing_set)
             matched_keys = len(self.policy.state_dict()) - len(missing_set)
@@ -2154,6 +2181,7 @@ class M6Trainer:
                 "newly_init_keys": int(newly_init_keys),
                 "newly_init_params": int(newly_init_params),
                 "newly_init_key_names": sorted(missing_set),
+                "migrated_legacy_sel_priors": int(n_migrated),
             }
             if newly_init_keys > 0:
                 print(

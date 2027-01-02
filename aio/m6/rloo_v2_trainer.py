@@ -119,6 +119,12 @@ from aio.m7.deep_policy import (
     m7_deep_model_name,
     m7_deep_param_count,
 )
+from aio.m6.edge_pipe_v2 import (
+    VALID_EDGE_PRIOR_MODES,
+    _SOFTMAX_SINK_INIT_PRIOR,
+    migrate_legacy_softor_sel_priors,
+    set_policy_edge_prior_mode,
+)
 from aio.m6.rloo_v2 import (
     DeferCounterfactualOutput,
     apply_dual_mv_sigma_floor,
@@ -748,6 +754,7 @@ class RLOOV2TrainConfig:
     event_centered_window_prob: float = 0.0
     use_compact_ms: bool = True
     single_slot_mv: bool = False
+    edge_prior_mode: Literal["soft_or", "additive"] = "soft_or"
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
     compile_model: bool = False
@@ -917,6 +924,10 @@ class RLOOV2TrainConfig:
         self.use_handover_curriculum = bool(self.use_handover_curriculum)
         self.use_compact_ms = bool(self.use_compact_ms)
         self.single_slot_mv = bool(self.single_slot_mv)
+        if str(self.edge_prior_mode) not in VALID_EDGE_PRIOR_MODES:
+            raise ValueError(
+                f"Unsupported edge_prior_mode={self.edge_prior_mode!r}; valid: {VALID_EDGE_PRIOR_MODES}"
+            )
         self.shape_bucketing = bool(self.shape_bucketing)
         self.cuda_graph_rollout = bool(self.cuda_graph_rollout)
         self.compile_model = bool(self.compile_model)
@@ -2159,13 +2170,30 @@ class RLOOV2Trainer:
             self.init_meta: dict[str, Any] = {"source": "in_memory"}
         elif cfg.init_from:
             self.model, self.init_meta = load_m6_policy_from_checkpoint(cfg.init_from, device=self.device)
+            if (
+                bool(getattr(self.model.cfg, "selective_graph", False))
+                and str(getattr(self.model.cfg, "edge_gate_mode", "")) == "softmax_sink"
+            ):
+                src_prior_mode = str(getattr(self.model.cfg, "edge_prior_mode", "additive"))
+                set_policy_edge_prior_mode(self.model, str(cfg.edge_prior_mode))
+                n_migrated = migrate_legacy_softor_sel_priors(self.model, src_prior_mode=src_prior_mode)
+                if n_migrated > 0:
+                    self.init_meta["migrated_legacy_sel_priors"] = int(n_migrated)
+                    print(
+                        f"[rloo_v2] migrated {n_migrated} legacy sel_prior params -> {_SOFTMAX_SINK_INIT_PRIOR:.2f}",
+                        flush=True,
+                    )
         else:
             resume_peek = self._resolve_resume_path()
             if resume_peek is not None:
                 self.model, self.init_meta = load_m6_policy_from_checkpoint(resume_peek, device=self.device)
             elif cfg.arch == "m7_deep":
                 self.model = M7DeepPolicy(
-                    M7DeepConfig(size=str(cfg.model_size), single_slot_mv=bool(cfg.single_slot_mv))
+                    M7DeepConfig(
+                        size=str(cfg.model_size),
+                        single_slot_mv=bool(cfg.single_slot_mv),
+                        edge_prior_mode=str(cfg.edge_prior_mode),
+                    )
                 ).to(self.device)
                 self.init_meta = {"source": f"fresh:m7_deep:{cfg.model_size}"}
             else:

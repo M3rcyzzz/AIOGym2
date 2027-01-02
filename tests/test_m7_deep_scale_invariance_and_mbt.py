@@ -351,21 +351,29 @@ def test_m7_deep_companion_runaway_block_diagonal_prior_no_readout_blowup() -> N
     """With block-diagonal `pair_prior` and a `10x` runaway in companion block 7 (`48x16`),
     upgraded `TwoIterLatentReadout` stays tightly bounded (eliminating the S22 `N=48` collapse)."""
     pol_full = _make_m7_deep(seed=25220, use_latent_readout=True).eval()
-    # Simulate trained log(N)-margin selective gates (matching commit df296d56 N=48 regime)
+    # Simulate trained log(N)-margin selective gates under bounded Soft-OR prior floor (z_floor=2.5, z_bg=-6.0, null=-5.5)
     with torch.no_grad():
         assert pol_full.edge_pipe.pipe_sel_prior is not None and pol_full.edge_pipe.pipe_sel is not None
-        assert pol_full.edge_pipe.pipe_sel.bias is not None
-        pol_full.edge_pipe.pipe_sel_prior.fill_(14.0)
+        assert pol_full.edge_pipe.pipe_sel.bias is not None and pol_full.edge_pipe.pipe_null is not None
+        pol_full.edge_pipe.pipe_sel_prior.fill_(2.5)
         pol_full.edge_pipe.pipe_sel.bias.fill_(-6.0)
+        pol_full.edge_pipe.pipe_null.fill_(-5.5)
         for blk in pol_full.blocks:
             assert blk.sel_prior_c2m is not None and blk.sel_c2m is not None and blk.sel_c2m.bias is not None
-            blk.sel_prior_c2m.fill_(14.0)
+            assert blk.null_c2m is not None
+            blk.sel_prior_c2m.fill_(2.5)
             blk.sel_c2m.bias.fill_(-6.0)
+            blk.null_c2m.fill_(-5.5)
             if blk.sel_prior_m2c is not None and blk.sel_m2c is not None and blk.sel_m2c.bias is not None:
-                blk.sel_prior_m2c.fill_(14.0)
+                assert blk.null_m2c is not None
+                blk.sel_prior_m2c.fill_(2.5)
                 blk.sel_m2c.bias.fill_(-6.0)
+                blk.null_m2c.fill_(-5.5)
             blk.prior_bias_c2m.fill_(10.0)
             blk.prior_bias_m2c.fill_(10.0)
+        assert pol_full.latent_readout is not None
+        pol_full.latent_readout.null_c2m.fill_(-5.5)
+        pol_full.latent_readout.null_m2c.fill_(-5.5)
 
     B, T, c0, m0, K = 1, 8, 3, 1, 16
     g = torch.Generator().manual_seed(25221)

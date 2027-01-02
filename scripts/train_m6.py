@@ -86,6 +86,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Selective edge gate mode ('sigmoid_sq' or scale-invariant 'softmax_sink'; default: sigmoid_sq for m6, softmax_sink for m7_deep)",
     )
     ap.add_argument(
+        "--edge-prior-mode", type=str, default=None, choices=("soft_or", "additive"),
+        help="Prior logit mode for softmax_sink ('soft_or' saturating floor or legacy 'additive'; default: soft_or for softmax_sink)",
+    )
+    ap.add_argument(
         "--edge-log-n-margin", action=argparse.BooleanOptionalAction, default=False,
         help="Enable M.6.3 learned-null log(N) margin selective edge BCE + softmax_sink NLL loss",
     )
@@ -394,6 +398,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         obs_version=args.obs_version,  # type: ignore[arg-type]
         action_space=args.action_space,  # type: ignore[arg-type]
         edge_gate_mode=args.edge_gate_mode,  # type: ignore[arg-type]
+        edge_prior_mode=getattr(args, "edge_prior_mode", None),  # type: ignore[arg-type]
         use_latent_coord_v2=bool(args.use_latent_coord_v2), edge_pipe_mode=str(args.edge_pipe_mode),  # type: ignore[arg-type]
         single_slot_mv=bool(getattr(args, "single_slot_mv", False)),
         out_dir=str(args.out_dir), seed=int(args.seed),

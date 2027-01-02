@@ -37,9 +37,12 @@ from aio.m2_net import (
     resolve_mv_unit_slew,
 )
 from aio.m6.edge_pipe_v2 import (
+    VALID_EDGE_PRIOR_MODES,
+    _SOFTMAX_SINK_INIT_PRIOR,
     BiCausalEdgePipeBridge,
     BiCausalEdgePipeState,
     BiCausalNormEdgePipe,
+    apply_edge_prior_logit,
 )
 from aio.m6.latent_coord_v2 import (
     CascadedMSState,
@@ -110,6 +113,7 @@ class M6Config:
     obs_version: str = "m2_legacy"
     action_space: str = "slew_v1"
     edge_gate_mode: str = "sigmoid_sq"
+    edge_prior_mode: Optional[str] = None
     phys_log_n: bool = False
     use_latent_coord_v2: bool = False
     edge_pipe_mode: str = "gapless"
@@ -137,6 +141,13 @@ class M6Config:
         eg_m = str(self.edge_gate_mode).strip()
         if eg_m not in VALID_EDGE_GATE_MODES:
             raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; expected one of {VALID_EDGE_GATE_MODES}")
+        ep_pr = (
+            ("soft_or" if eg_m == "softmax_sink" else "additive")
+            if self.edge_prior_mode is None
+            else str(self.edge_prior_mode).strip()
+        )
+        if ep_pr not in VALID_EDGE_PRIOR_MODES:
+            raise ValueError(f"Unsupported edge_prior_mode={self.edge_prior_mode!r}; expected one of {VALID_EDGE_PRIOR_MODES}")
         ep_m = str(self.edge_pipe_mode).strip()
         if ep_m not in VALID_EDGE_PIPE_MODES:
             raise ValueError(f"Unsupported edge_pipe_mode={self.edge_pipe_mode!r}; expected one of {VALID_EDGE_PIPE_MODES}")
@@ -150,6 +161,7 @@ class M6Config:
         object.__setattr__(self, "obs_version", obs_v)
         object.__setattr__(self, "action_space", act_s)
         object.__setattr__(self, "edge_gate_mode", eg_m)
+        object.__setattr__(self, "edge_prior_mode", ep_pr)
         object.__setattr__(self, "phys_log_n", bool(self.phys_log_n))
         object.__setattr__(self, "use_latent_coord_v2", bool(self.use_latent_coord_v2))
         object.__setattr__(self, "edge_pipe_mode", ep_m)
@@ -181,7 +193,10 @@ class M6Config:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "M6Config":
         valid = cls.__dataclass_fields__.keys()
-        return cls(**{k: data[k] for k in valid if k in data})
+        kw = {k: data[k] for k in valid if k in data}
+        if "edge_prior_mode" not in kw:
+            kw["edge_prior_mode"] = "additive"
+        return cls(**kw)
 
 
 def m6_model_name(cfg: M6Config) -> str:
@@ -1208,6 +1223,7 @@ class GaplessEdgePipeM6(nn.Module):
         self.d_ch, self.d_edge = cfg.d_ch, cfg.d_edge
         self.selective_graph: bool = bool(cfg.selective_graph)
         self.edge_gate_mode: str = str(cfg.edge_gate_mode)
+        self.edge_prior_mode: str = str(cfg.edge_prior_mode)
         self.lag_bins = resolve_lag_bins(DEFAULT_LAG_BINS_M2, max_lag=cfg.max_lag)
         self.n_bins = len(self.lag_bins)
         self.max_lag = max(hi for _, hi in self.lag_bins)
@@ -1262,7 +1278,9 @@ class GaplessEdgePipeM6(nn.Module):
             self.pipe_sel: Optional[nn.Linear] = nn.Linear(self.d_edge, 1, bias=True)
             nn.init.normal_(self.pipe_sel.weight, std=0.02)
             nn.init.constant_(self.pipe_sel.bias, -3.5)
-            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+            use_soft_or = self.edge_gate_mode == "softmax_sink" and self.edge_prior_mode == "soft_or"
+            prior_init = _SOFTMAX_SINK_INIT_PRIOR if use_soft_or else 5.5
+            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
             null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
             self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
         else:
@@ -1351,9 +1369,9 @@ class GaplessEdgePipeM6(nn.Module):
                 hp_f = pair_prior_slot[..., 2].float()
                 ws_f = w_slot.float()
                 e_sel_f = self.pipe_sel_norm(e_f).float()
-                z_pipe = (
-                    F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
-                    + self.pipe_sel_prior.float() * hp_f
+                z_pipe_raw = F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
+                z_pipe = apply_edge_prior_logit(
+                    z_pipe_raw, self.pipe_sel_prior, hp_f, self.edge_gate_mode, self.edge_prior_mode
                 )
                 if self.edge_gate_mode == "softmax_sink":
                     c_sz, ms_sz = z_pipe.shape[-2], z_pipe.shape[-1]
@@ -2025,12 +2043,18 @@ class CoupledGraphBlock(nn.Module):
         self, d_ch: int, d_edge: int, n_heads: int, d_ff: int, *,
         n_layers: int = 1, use_temporal: bool = False, temp_window: int = 128,
         selective_graph: bool = False, edge_gate_mode: str = "sigmoid_sq",
+        edge_prior_mode: Optional[str] = None,
         use_latent_coord_v2: bool = False,
     ) -> None:
         super().__init__()
         self.d_ch, self.n_heads, self.head_dim = d_ch, n_heads, d_ch // n_heads
         self.selective_graph: bool = bool(selective_graph)
         self.edge_gate_mode: str = str(edge_gate_mode)
+        self.edge_prior_mode: str = (
+            ("soft_or" if self.edge_gate_mode == "softmax_sink" else "additive")
+            if edge_prior_mode is None
+            else str(edge_prior_mode)
+        )
         self.use_latent_coord_v2: bool = bool(use_latent_coord_v2)
         res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
         self.temp_attn: Optional[CausalTemporalAttn] = (
@@ -2070,8 +2094,10 @@ class CoupledGraphBlock(nn.Module):
             nn.init.constant_(self.sel_c2m.bias, -3.5)
             nn.init.normal_(self.sel_m2c.weight, std=0.02)
             nn.init.constant_(self.sel_m2c.bias, -3.5)
-            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
-            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+            use_soft_or = self.edge_gate_mode == "softmax_sink" and self.edge_prior_mode == "soft_or"
+            prior_init = _SOFTMAX_SINK_INIT_PRIOR if use_soft_or else 5.5
+            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
+            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
             null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
             self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
             self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
@@ -2348,9 +2374,9 @@ class CoupledGraphBlock(nn.Module):
                 with torch.amp.autocast(device_type=en.device.type, enabled=False):
                     en_f, hp_f = en.float(), hp.float()
                     edge_m_f = (cv_mask.float() > 0.5).float()[..., :, None] * (mm_slot.float() > 0.5).float()[..., None, :]
-                    z_c2m = (
-                        F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
-                        + self.sel_prior_c2m.float() * hp_f
+                    zc_raw = F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
+                    z_c2m = apply_edge_prior_logit(
+                        zc_raw, self.sel_prior_c2m, hp_f, self.edge_gate_mode, self.edge_prior_mode
                     )
                     if self.edge_gate_mode == "softmax_sink":
                         log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
@@ -2402,13 +2428,13 @@ class CoupledGraphBlock(nn.Module):
                 edge_m_f = (cv_mask.float() > 0.5).float()[..., :, None] * (mm_slot.float() > 0.5).float()[..., None, :]
                 ws_f = w_slot.float()
 
-                z_c2m = (
-                    F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
-                    + self.sel_prior_c2m.float() * hp_f
+                zc_raw = F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
+                zm_raw = F.linear(en_f, self.sel_m2c.weight.float(), self.sel_m2c.bias.float())[..., 0]
+                z_c2m = apply_edge_prior_logit(
+                    zc_raw, self.sel_prior_c2m, hp_f, self.edge_gate_mode, self.edge_prior_mode
                 )
-                z_m2c = (
-                    F.linear(en_f, self.sel_m2c.weight.float(), self.sel_m2c.bias.float())[..., 0]
-                    + self.sel_prior_m2c.float() * hp_f
+                z_m2c = apply_edge_prior_logit(
+                    zm_raw, self.sel_prior_m2c, hp_f, self.edge_gate_mode, self.edge_prior_mode
                 )
                 if self.edge_gate_mode == "softmax_sink":
                     log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
@@ -2628,6 +2654,7 @@ class M6Policy(nn.Module):
                     temp_window=self.cfg.temp_window,
                     selective_graph=self.cfg.selective_graph,
                     edge_gate_mode=self.cfg.edge_gate_mode,
+                    edge_prior_mode=self.cfg.edge_prior_mode,
                     use_latent_coord_v2=self.cfg.use_latent_coord_v2,
                 )
                 for layer_idx in range(self.cfg.n_layers)
@@ -4541,12 +4568,22 @@ def _softmax_sink_margin_loss(
     null_logit: Optional[torch.Tensor] = None,
     n_active: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Scale-invariant softmax-with-sink positive-set NLL (`-log w_pos`) and disconnected sink NLL (`-log w_sink`)."""
+    """Scale-invariant per-positive-edge softmax-with-sink margin NLL and disconnected sink NLL.
+
+    Every active positive edge `p` must individually beat the background + sink competition
+    `lse_neg_sink = logsumexp(z_bg + log(w_bg), sink)` via `softplus(lse_neg_sink - z_p)`,
+    averaged with `edge_weight` over active positives. Reduces identically to `lse_all - z_p`
+    for single-positive receivers while preventing one high-logit prior edge from starving
+    unpriored true edges on multi-input MIMO plants (`24x10`, `48x20`), and preserves exact
+    dual-slot MV (`0.5 + 0.5 == 1.0`) invariance.
+    """
     z_f = logits.float()
     active_e = edge_weight > 1e-8
     pos_e = active_e & (target > 0.5)
     neg_e = active_e & (~pos_e)
-    has_pos = (edge_weight * pos_e.float()).sum(dim=red_dim) > 1e-8
+    pos_w = edge_weight * pos_e.float()
+    pos_w_sum = pos_w.sum(dim=red_dim)
+    has_pos = pos_w_sum > 1e-8
     has_neg = (edge_weight * neg_e.float()).sum(dim=red_dim) > 1e-8
     valid_r = has_pos | has_neg
     rw = valid_r.float() if recv_weight is None else (recv_weight * valid_r.float())
@@ -4562,15 +4599,12 @@ def _softmax_sink_margin_loss(
     sink_shape[red_dim] = 1
     sink = (null_t + torch.log(n_eff)).expand(*sink_shape)
 
-    z_masked = (z_f + log_w).masked_fill(~active_e, -1e9)
-    lse_all = torch.logsumexp(torch.cat((z_masked, sink), dim=red_dim), dim=red_dim)
+    z_neg_masked = (z_f + log_w).masked_fill(~neg_e, -1e9)
+    lse_neg_sink = torch.logsumexp(torch.cat((z_neg_masked, sink), dim=red_dim), dim=red_dim, keepdim=True)
 
-    z_pos_raw = (z_f + log_w).masked_fill(~pos_e, -1e9)
-    z_pos_safe = torch.where(has_pos.unsqueeze(red_dim), z_pos_raw, torch.zeros_like(z_pos_raw))
-    lse_pos = torch.logsumexp(z_pos_safe, dim=red_dim)
-
-    pos_nll = (lse_all - lse_pos).clamp_min(0.0)
-    sink_nll = (lse_all - sink.squeeze(red_dim)).clamp_min(0.0)
+    pos_loss_each = F.softplus(lse_neg_sink - z_f)
+    pos_nll = (pos_loss_each * pos_w).sum(dim=red_dim) / pos_w_sum.clamp_min(1e-8)
+    sink_nll = (lse_neg_sink.squeeze(red_dim) - sink.squeeze(red_dim)).clamp_min(0.0)
     nll = torch.where(has_pos, pos_nll, sink_nll)
     den = rw.sum()
     return torch.where(den > 1e-8, (nll * rw).sum() / den.clamp_min(1e-8), torch.zeros_like(den))

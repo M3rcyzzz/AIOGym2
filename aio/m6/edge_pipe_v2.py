@@ -27,7 +27,7 @@ Constitutional & engineering guarantees:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 import math
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
 
@@ -43,6 +43,10 @@ if TYPE_CHECKING:
     from aio.m6.model import M6Config
 
 _SOFTMAX_SINK_INIT_NULL: float = -2.5
+_SOFTMAX_SINK_INIT_PRIOR: float = 1.5
+_SOFTMAX_SINK_PRIOR_MIN: float = -2.0
+_SOFTMAX_SINK_PRIOR_MAX: float = 2.5
+VALID_EDGE_PRIOR_MODES: tuple[str, ...] = ("soft_or", "additive")
 DEFAULT_REV_LAGS: tuple[int, ...] = (0, 1, 2, 3, 4)
 # Quiet-safe Lyapunov norm floors for zero-centered innovation and strictly-odd streams.
 # Bounds small-signal gain at steady state (1/0.05 = 20x vs 1/1e-3 = 1,000x; cos_eps 1e-2 vs 1e-5)
@@ -50,6 +54,97 @@ DEFAULT_REV_LAGS: tuple[int, ...] = (0, 1, 2, 3, 4)
 DEFAULT_INNOV_NORM_FLOOR: float = 0.05
 DEFAULT_ODD_NORM_FLOOR: float = 0.05
 DEFAULT_COS_EPS: float = 1e-2
+
+
+def apply_edge_prior_logit(
+    z_raw: torch.Tensor,
+    sel_prior: torch.Tensor,
+    hp_f: torch.Tensor,
+    edge_gate_mode: str,
+    edge_prior_mode: str = "soft_or",
+) -> torch.Tensor:
+    """Apply prior bias to raw selective edge logits.
+
+    Under `softmax_sink` with `edge_prior_mode == "soft_or"`, uses a saturating soft-OR prior floor
+    `z = z_raw + hp * softplus(z_floor - z_raw)` with `z_floor = clamp(sel_prior, -2.0, 2.5)`:
+      - Before identification (`z_raw ~ -3.5`), priored edges lift cleanly to `z ~ z_floor` (`+1.5`).
+      - After identification (`z_raw >= +2.0`), `softplus(z_floor - z_raw) -> 0`, eliminating the
+        unbounded `exp(+5.5) = 252x` prior-edge softmax monopoly on partial-prior MIMO plants.
+    Legacy `sigmoid_sq` and legacy `edge_prior_mode == "additive"` checkpoints retain exact
+    additive `z_raw + sel_prior * hp` for bit-exact historical reproduction.
+    """
+    if edge_gate_mode == "softmax_sink" and edge_prior_mode == "soft_or":
+        z_floor = sel_prior.float().clamp(_SOFTMAX_SINK_PRIOR_MIN, _SOFTMAX_SINK_PRIOR_MAX)
+        return z_raw + hp_f * F.softplus(z_floor - z_raw)
+    return z_raw + sel_prior.float() * hp_f
+
+
+def set_policy_edge_prior_mode(policy: nn.Module, edge_prior_mode: str) -> None:
+    """Update `edge_prior_mode` across `policy.cfg`, edge pipes, and graph blocks in-place."""
+    mode = str(edge_prior_mode).strip()
+    if mode not in VALID_EDGE_PRIOR_MODES:
+        raise ValueError(f"Unsupported edge_prior_mode={edge_prior_mode!r}; expected one of {VALID_EDGE_PRIOR_MODES}")
+    cfg = getattr(policy, "cfg", None)
+    if cfg is not None and hasattr(cfg, "edge_prior_mode"):
+        policy.cfg = dc_replace(cfg, edge_prior_mode=mode)
+    ep = getattr(policy, "edge_pipe", None)
+    if ep is not None and hasattr(ep, "edge_prior_mode"):
+        ep.edge_prior_mode = mode
+    ep_bridge = getattr(policy, "edge_pipe_bridge", None)
+    if ep_bridge is not None and hasattr(ep_bridge, "core") and hasattr(ep_bridge.core, "edge_prior_mode"):
+        ep_bridge.core.edge_prior_mode = mode
+    for blk in getattr(policy, "blocks", ()):
+        if hasattr(blk, "edge_prior_mode"):
+            blk.edge_prior_mode = mode
+
+
+def migrate_legacy_softor_sel_priors(
+    policy: nn.Module,
+    *,
+    src_prior_mode: Optional[str] = None,
+    init_floor: float = _SOFTMAX_SINK_INIT_PRIOR,
+) -> int:
+    """Migrate legacy unbounded `sel_prior` params into the interior Soft-OR floor (`1.5`) on `--init-from`.
+
+    Runs ONLY when `policy` uses `softmax_sink` + `soft_or` AND the loaded checkpoint either used
+    legacy `additive` priors or contains any `sel_prior > 2.5` (where `clamp(-2.0, 2.5)` would
+    otherwise pin `sel_prior` at the upper clamp boundary with zero gradient). Never called on
+    normal `--resume` of a `soft_or` checkpoint so learned interior `sel_prior` values are preserved.
+    """
+    cfg = getattr(policy, "cfg", None)
+    if cfg is None or not bool(getattr(cfg, "selective_graph", False)):
+        return 0
+    if str(getattr(cfg, "edge_gate_mode", "")) != "softmax_sink":
+        return 0
+    if str(getattr(cfg, "edge_prior_mode", "soft_or")) != "soft_or":
+        return 0
+
+    sel_params: list[nn.Parameter] = []
+    ep = getattr(policy, "edge_pipe", None)
+    if ep is not None and getattr(ep, "pipe_sel_prior", None) is not None:
+        sel_params.append(ep.pipe_sel_prior)
+    ep_bridge = getattr(policy, "edge_pipe_bridge", None)
+    if ep_bridge is not None and hasattr(ep_bridge, "core") and getattr(ep_bridge.core, "pipe_sel_prior", None) is not None:
+        sel_params.append(ep_bridge.core.pipe_sel_prior)
+    for blk in getattr(policy, "blocks", ()):
+        if getattr(blk, "sel_prior_c2m", None) is not None:
+            sel_params.append(blk.sel_prior_c2m)
+        if getattr(blk, "sel_prior_m2c", None) is not None:
+            sel_params.append(blk.sel_prior_m2c)
+
+    if not sel_params:
+        return 0
+
+    is_legacy = (src_prior_mode == "additive") or any(
+        bool(p.detach().float().max() > _SOFTMAX_SINK_PRIOR_MAX) for p in sel_params
+    )
+    if not is_legacy:
+        return 0
+
+    with torch.no_grad():
+        for p in sel_params:
+            p.fill_(float(init_floor))
+    return len(sel_params)
 
 
 def _smooth_abs(x: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
@@ -504,6 +599,7 @@ class BiCausalNormEdgePipe(nn.Module):
         slow_gamma: Optional[float] = None,
         selective_graph: Optional[bool] = None,
         edge_gate_mode: Optional[str] = None,
+        edge_prior_mode: Optional[str] = None,
         cos_eps: float = DEFAULT_COS_EPS,
         exc_scale_init: float = 10.0,
         shrink_prior_init: float = 0.15,
@@ -528,6 +624,16 @@ class BiCausalNormEdgePipe(nn.Module):
         self.edge_gate_mode = str(
             edge_gate_mode if edge_gate_mode is not None else (cfg.edge_gate_mode if cfg is not None else "softmax_sink")
         )
+        epm_default = "soft_or" if self.edge_gate_mode == "softmax_sink" else "additive"
+        self.edge_prior_mode = str(
+            edge_prior_mode
+            if edge_prior_mode is not None
+            else (getattr(cfg, "edge_prior_mode", epm_default) if cfg is not None else epm_default)
+        )
+        if self.edge_prior_mode not in VALID_EDGE_PRIOR_MODES:
+            raise ValueError(
+                f"Unsupported edge_prior_mode={self.edge_prior_mode!r}; expected one of {VALID_EDGE_PRIOR_MODES}"
+            )
         self.include_pipe = bool(include_pipe)
         self.cos_eps = float(cos_eps)
 
@@ -649,7 +755,9 @@ class BiCausalNormEdgePipe(nn.Module):
             self.pipe_sel: Optional[nn.Linear] = nn.Linear(self.d_edge_even, 1, bias=True)
             nn.init.normal_(self.pipe_sel.weight, std=0.02)
             nn.init.constant_(self.pipe_sel.bias, -3.5)
-            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+            use_soft_or = self.edge_gate_mode == "softmax_sink" and self.edge_prior_mode == "soft_or"
+            prior_init = _SOFTMAX_SINK_INIT_PRIOR if use_soft_or else 5.5
+            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), prior_init, dtype=torch.float32))
             null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
             self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
         else:
@@ -907,9 +1015,9 @@ class BiCausalNormEdgePipe(nn.Module):
                 hp_f = pair_prior_slot[..., 2].float()
                 ws_f = w_slot.float()
                 e_sel_f = self.pipe_sel_norm(e_even_f).float()
-                z_pipe = (
-                    F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
-                    + self.pipe_sel_prior.float() * hp_f
+                z_pipe_raw = F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
+                z_pipe = apply_edge_prior_logit(
+                    z_pipe_raw, self.pipe_sel_prior, hp_f, self.edge_gate_mode, self.edge_prior_mode
                 )
                 if self.edge_gate_mode == "softmax_sink":
                     c_sz, ms_sz = z_pipe.shape[-2], z_pipe.shape[-1]
@@ -1984,6 +2092,7 @@ class BiCausalEdgePipeBridge(nn.Module):
         slow_gamma: Optional[float] = None,
         selective_graph: Optional[bool] = None,
         edge_gate_mode: Optional[str] = None,
+        edge_prior_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.d_ch = int(d_ch if d_ch is not None else (cfg.d_ch if cfg is not None else 320))
@@ -2014,6 +2123,7 @@ class BiCausalEdgePipeBridge(nn.Module):
             slow_gamma=slow_gamma,
             selective_graph=selective_graph,
             edge_gate_mode=edge_gate_mode,
+            edge_prior_mode=edge_prior_mode,
             include_pipe=True,
             pipe_hidden_dim=self.d_bottleneck,
             zero_init_out=False,
@@ -2292,9 +2402,13 @@ __all__ = [
     "DEFAULT_INNOV_NORM_FLOOR",
     "DEFAULT_ODD_NORM_FLOOR",
     "DEFAULT_REV_LAGS",
+    "VALID_EDGE_PRIOR_MODES",
     "BiCausalEdgePipeBridge",
     "BiCausalEdgePipeState",
     "BiCausalNormEdgePipe",
+    "apply_edge_prior_logit",
     "build_haar_lag_basis",
     "compute_raw_bicausal_corr_seq",
+    "migrate_legacy_softor_sel_priors",
+    "set_policy_edge_prior_mode",
 ]
