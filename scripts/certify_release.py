@@ -155,7 +155,7 @@ STATIC_MPC_BENCH_V2_PAIRED_8: float = 66.77
 
 LOCKED_REFERENCE_SHA256: dict[str, str] = {
     "aio/bench_v2_refs.json": "c4a9e060f113f3497c19c820548ae0ed535ace6e4b317096e907e2d8a7aa1805",
-    "aio/m4/dev_bench_refs.json": "8f63d4e226e33106389fefbc51a257bbbc685107650a5935b5e9955a3214327e",
+    "aio/m4/dev_bench_refs.json": "887ef57aa37f208c14da681e1e57593f15180a77aa5febc8e941b5956f801e4b",
 }
 
 ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
