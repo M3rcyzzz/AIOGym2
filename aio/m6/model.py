@@ -4336,7 +4336,17 @@ class M6AuxPhysicsHeads(nn.Module):
         )
         fn = self._compiled_fns.get("forward") if can_comp else None
         if fn is not None:
-            pair_pred, cv_pred, mv_pred = fn(h_cv.contiguous(), h_mv_phys.contiguous(), e_cm_phys.contiguous())
+            B, T, C = int(h_cv.shape[0]), int(h_cv.shape[1]), int(h_cv.shape[2])
+            M = int(h_mv_phys.shape[2])
+            N_bt = B * T
+            pp_f, cp_f, mp_f = fn(
+                h_cv.contiguous().reshape(N_bt, C, h_cv.shape[-1]),
+                h_mv_phys.contiguous().reshape(N_bt, M, h_mv_phys.shape[-1]),
+                e_cm_phys.contiguous().reshape(N_bt, C, M, e_cm_phys.shape[-1]),
+            )
+            pair_pred = pp_f.reshape(B, T, C, M, pp_f.shape[-1])
+            cv_pred = cp_f.reshape(B, T, C, cp_f.shape[-1])
+            mv_pred = mp_f.reshape(B, T, M, mp_f.shape[-1])
         else:
             pair_pred, cv_pred, mv_pred = self._forward_impl(h_cv, h_mv_phys, e_cm_phys)
         return {"pair_pred": pair_pred, "cv_pred": cv_pred, "mv_pred": mv_pred}
