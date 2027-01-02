@@ -20,6 +20,10 @@ from hflash.control.oracle import (
     compute_frozen_oracle_anchor,
 )
 from hflash.control.sidecar import LABEL_LAGS, TeacherSidecar
+from hflash.control.wired_linear import (
+    compute_wired_port_trust_mask,
+    linearize_wired_closed_loop_volterra,
+)
 
 __all__ = [
     "AdaptiveMPC",
@@ -39,8 +43,10 @@ __all__ = [
     "TeacherSidecar",
     "compute_batch_sha256",
     "compute_frozen_oracle_anchor",
+    "compute_wired_port_trust_mask",
     "effective_horizon",
     "effective_unit_horizons",
+    "linearize_wired_closed_loop_volterra",
     "spd_solve",
     "step_responses",
 ]

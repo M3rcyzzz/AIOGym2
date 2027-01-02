@@ -1462,6 +1462,31 @@ def _build_orthogonal_probe_schedule(
     return sched.to(device=dev, dtype=dt)
 
 
+def _cyclic_active_slot_map(mask: torch.Tensor, donor_idx: torch.Tensor) -> torch.Tensor:
+    """Map each active slot of unit `u` cyclically onto active slots of `donor_idx[u]` -> `(n, K)` long.
+
+    Guarantees that under `permute_slots=True` and heterogeneous active MV/CV counts across units,
+    every active recipient channel receives genuine mismatched donor excitation instead of masked zeros.
+    """
+    n_u, k_slots = int(mask.shape[0]), int(mask.shape[1])
+    mask_cpu = mask.detach().to(device="cpu", dtype=torch.bool)
+    donor_cpu = donor_idx.detach().to(device="cpu", dtype=torch.long).tolist()
+    active_lists = [
+        [j for j in range(k_slots) if bool(mask_cpu[u, j].item())]
+        for u in range(n_u)
+    ]
+    slot_map = torch.arange(k_slots, dtype=torch.long)[None, :].repeat(n_u, 1)
+    for u in range(n_u):
+        d = int(donor_cpu[u])
+        r_act = active_lists[u]
+        d_act = active_lists[d]
+        if not r_act or not d_act:
+            continue
+        for rank, r_slot in enumerate(r_act):
+            slot_map[u, r_slot] = d_act[rank % len(d_act)]
+    return slot_map.to(device=mask.device)
+
+
 @torch.no_grad()
 def _generate_blind_prehistory(
     batch: ProcessBatch,
@@ -1637,6 +1662,9 @@ def _generate_blind_prehistory(
     cum_du_total = cum_du_cur_list[-1]
     cum_dwp_total = cum_dwp_cur_list[-1] if cum_dwp_cur_list else None
 
+    cv_slot_map = _cyclic_active_slot_map(obs_last["cv_mask"].to(device=dev) > 0.5, donor_idx)
+    mv_slot_map = _cyclic_active_slot_map(obs_last["mv_mask"].to(device=dev) > 0.5, donor_idx)
+
     # Pass 2: construct endpoint-anchored permuted sequence landing continuously on handover_obs.prev!
     perm_seq: list[tuple[Obs, torch.Tensor]] = []
     for idx_k, (obs_k, act_k) in enumerate(real_seq):
@@ -1654,8 +1682,8 @@ def _generate_blind_prehistory(
 
         tol_k = (obs_k["cv_tol"] if obs_k.get("cv_tol") is not None else obs_k["cv_band"]).to(torch.float64).clamp_min(1e-9)
         anchor_k = obs_k["cv_target"].to(torch.float64) + y_end_rel_tgt * tol_k
-        off_cur = (cum_dy_total - cum_dy_cur_list[idx_k])[donor_idx]
-        off_prev = (cum_dy_total - cum_dy_prev_list[idx_k])[donor_idx]
+        off_cur = torch.gather((cum_dy_total - cum_dy_cur_list[idx_k])[donor_idx], 1, cv_slot_map)
+        off_prev = torch.gather((cum_dy_total - cum_dy_prev_list[idx_k])[donor_idx], 1, cv_slot_map)
         p_obs["cv_value"] = ((anchor_k + off_cur * tol_k) * cv_m64 * cv_kn64).to(obs_k["cv_value"].dtype)
         p_obs["cv_prev"] = ((anchor_k + off_prev * tol_k) * cv_m64 * cv_kn64).to(obs_k["cv_prev"].dtype)
 
@@ -1663,8 +1691,8 @@ def _generate_blind_prehistory(
         u_lo_k = obs_k["mv_lo"].to(torch.float64)
         u_hi_k = obs_k["mv_hi"].to(torch.float64)
         u_anchor_k = u_lo_k + u_end_rel_lo * slew_k
-        u_off_cur = (cum_du_total - cum_du_cur_list[idx_k])[donor_idx]
-        u_off_prev = (cum_du_total - cum_du_prev_list[idx_k])[donor_idx]
+        u_off_cur = torch.gather((cum_du_total - cum_du_cur_list[idx_k])[donor_idx], 1, mv_slot_map)
+        u_off_prev = torch.gather((cum_du_total - cum_du_prev_list[idx_k])[donor_idx], 1, mv_slot_map)
         p_mv_pos = torch.minimum(torch.maximum(u_anchor_k - u_off_cur * slew_k, u_lo_k), u_hi_k) * mv_m64
         p_mv_prev = torch.minimum(torch.maximum(u_anchor_k - u_off_prev * slew_k, u_lo_k), u_hi_k) * mv_m64
         p_obs["mv_pos"] = p_mv_pos.to(obs_k["mv_pos"].dtype)
@@ -1689,8 +1717,8 @@ def _generate_blind_prehistory(
             wp_lo_k = obs_k["mv_write_point_lo"].to(torch.float64)
             wp_hi_k = obs_k["mv_write_point_hi"].to(torch.float64)
             wp_anc_k = wp_lo_k + wp_u_end_rel_lo * wp_slew_k
-            wp_off_cur = (cum_dwp_total - cum_dwp_cur_list[idx_k])[donor_idx]
-            wp_off_prev = (cum_dwp_total - cum_dwp_prev_list[idx_k])[donor_idx]
+            wp_off_cur = torch.gather((cum_dwp_total - cum_dwp_cur_list[idx_k])[donor_idx], 1, mv_slot_map)
+            wp_off_prev = torch.gather((cum_dwp_total - cum_dwp_prev_list[idx_k])[donor_idx], 1, mv_slot_map)
             p_wp_pos = torch.minimum(torch.maximum(wp_anc_k - wp_off_cur * wp_slew_k, wp_lo_k), wp_hi_k) * mv_m64
             p_wp_prev = torch.minimum(torch.maximum(wp_anc_k - wp_off_prev * wp_slew_k, wp_lo_k), wp_hi_k) * mv_m64
             p_obs["mv_write_point_pos"] = p_wp_pos.to(obs_k["mv_write_point_pos"].dtype)
@@ -1714,7 +1742,7 @@ def _generate_blind_prehistory(
                         sd_b, p_obs["mv_write_point_prev_pos"], p_obs["mv_write_point_prev_achieved"]
                     )
 
-        perm_act = act_k[donor_idx] * obs_k["mv_mask"]
+        perm_act = torch.gather(act_k[donor_idx], 1, mv_slot_map) * obs_k["mv_mask"]
         perm_seq.append((p_obs, perm_act))  # type: ignore[arg-type]
 
     pre_cmd_tv_u = torch.stack(cmd_tv_steps, dim=0).mean(dim=0)

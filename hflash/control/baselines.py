@@ -32,8 +32,39 @@ from hflash.control.dmc import (
     spd_solve,
     step_responses,
 )
+from hflash.control.wired_linear import linearize_wired_closed_loop_volterra
+from hflash.core.step import reset
 from hflash.core.types import ProcessBatch
 from hflash.protocol.obs import Obs, PublicSpec
+
+
+def _commissioning_nominal_model(
+    batch: ProcessBatch,
+    *,
+    horizon: int,
+    per_unit_integrator: bool = False,
+) -> NominalModel:
+    """Extract frozen t=0 commissioning `NominalModel` aligned to actual write-point coordinates.
+
+    Unwired batches use open-loop `step_responses(...)` directly. Wired batches linearize ONCE at
+    commissioning (`k = 0`, `reset(batch, calm=False)`) via exact closed-loop Volterra so `S_pub`
+    and `integ` match actual write-point dynamics (direct actuator, outer_pi_sp with active inner
+    PI, built_in_sp, or mixed wiring) with zero post-commissioning plant truth or leakage.
+    """
+    sr = step_responses(
+        batch,
+        seg=0,
+        k=0,
+        horizon=horizon,
+        apply_public_perm=True,
+        per_unit_integrator=per_unit_integrator,
+    )
+    if batch.wiring_spec is not None:
+        st0 = reset(batch, calm=False)
+        sr, _, _ = linearize_wired_closed_loop_volterra(
+            batch, st0, 0, sr, apply_public_perm=True
+        )
+    return sr.to_nominal_model()
 
 
 def _as_batched_tensor(x, ref: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, bool]:
@@ -104,7 +135,41 @@ def _extract_public_signals(
     else:
         scale_ratio = torch.ones_like(cv_band)
 
-    slew_safe = mv_slew.clamp_min(1e-9)
+    has_wp = (
+        obs.get("mv_write_point_pos") is not None
+        and obs.get("mv_write_point_prev_pos") is not None
+        and obs.get("mv_write_point_lo") is not None
+        and obs.get("mv_write_point_hi") is not None
+        and (
+            obs.get("mv_write_point_slew_nom") is not None
+            or obs.get("mv_write_point_slew") is not None
+        )
+    )
+    if has_wp:
+        eff_mv_pos = g("mv_write_point_pos")
+        eff_mv_prev_pos = g("mv_write_point_prev_pos")
+        eff_mv_lo = g("mv_write_point_lo")
+        eff_mv_hi = g("mv_write_point_hi")
+        eff_mv_slew = (
+            g("mv_write_point_slew_nom")
+            if obs.get("mv_write_point_slew_nom") is not None
+            else g("mv_write_point_slew")
+        )
+    else:
+        eff_mv_pos = mv_pos
+        eff_mv_prev_pos = mv_prev_pos
+        eff_mv_lo = mv_lo
+        eff_mv_hi = mv_hi
+        eff_mv_slew = mv_slew
+
+    if obs.get("mv_confirmed") is not None:
+        mv_solve_mask = mv_mask * (g("mv_confirmed") > 0.5).to(mv_mask.dtype)
+    elif obs.get("mv_write_auth") is not None:
+        mv_solve_mask = mv_mask * (g("mv_write_auth") > 0.5).to(mv_mask.dtype)
+    else:
+        mv_solve_mask = mv_mask
+
+    slew_safe = eff_mv_slew.clamp_min(1e-9)
     # Dimensionless CV error & bounds in commissioning `scale0` units (identical in normalized & physical!)
     y_rel = ((cv_value - cv_target) / cv_band) * scale_ratio * cv_mask
     y_prev_rel = ((cv_prev - cv_target) / cv_band) * scale_ratio * cv_mask
@@ -114,10 +179,10 @@ def _extract_public_signals(
     # Raw DV value in commissioning scale0 units (cv_target is 0 for DV rows in both coordinate systems)
     dv_val = ((cv_value - cv_target) / cv_band) * scale_ratio * cv_is_dv * cv_mask
 
-    # Dimensionless MV moves & bounds in `mv_slew` units (invariant to dynamic [u_lo, u_hi] changes!)
-    du_slew = ((mv_pos - mv_prev_pos) / slew_safe) * mv_mask
-    u_lo_rel = ((mv_lo - mv_pos) / slew_safe) * mv_mask
-    u_hi_rel = ((mv_hi - mv_pos) / slew_safe) * mv_mask
+    # Dimensionless MV moves & bounds in actual write-point slew units (invariant to dynamic [lo, hi] changes!)
+    du_slew = ((eff_mv_pos - eff_mv_prev_pos) / slew_safe) * mv_mask
+    u_lo_rel = ((eff_mv_lo - eff_mv_pos) / slew_safe) * mv_mask
+    u_hi_rel = ((eff_mv_hi - eff_mv_pos) / slew_safe) * mv_mask
 
     return dict(
         unbatched=unbatched,
@@ -136,12 +201,13 @@ def _extract_public_signals(
         cv_known=cv_known,
         cv_age=cv_age,
         cv_priority=cv_priority,
-        mv_pos=mv_pos,
-        mv_prev_pos=mv_prev_pos,
-        mv_lo=mv_lo,
-        mv_hi=mv_hi,
-        mv_slew=mv_slew,
+        mv_pos=eff_mv_pos,
+        mv_prev_pos=eff_mv_prev_pos,
+        mv_lo=eff_mv_lo,
+        mv_hi=eff_mv_hi,
+        mv_slew=eff_mv_slew,
         mv_mask=mv_mask,
+        mv_solve_mask=mv_solve_mask,
         du_slew=du_slew,
         u_lo_rel=u_lo_rel,
         u_hi_rel=u_hi_rel,
@@ -412,7 +478,7 @@ class StaticMPC:
             kwargs.setdefault("integ_l2", 0.03)
         if horizon_mode == "batch":
             eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
-            nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+            nom = _commissioning_nominal_model(batch, horizon=eff_h, per_unit_integrator=False)
             ctl = cls(nom, horizon=eff_h, **kwargs)
             ctl.horizon_mode = "batch"
             ctl.unit_horizons = (int(eff_h),) * int(batch.n)
@@ -429,14 +495,7 @@ class StaticMPC:
 
         if len(buckets_map) == 1:
             only_h = int(unit_hs[0])
-            nom = step_responses(
-                batch,
-                seg=0,
-                k=0,
-                horizon=only_h,
-                apply_public_perm=True,
-                per_unit_integrator=True,
-            ).to_nominal_model()
+            nom = _commissioning_nominal_model(batch, horizon=only_h, per_unit_integrator=True)
             ctl = cls(nom, horizon=only_h, **kwargs)
             ctl.horizon_mode = "per_unit"
             ctl.unit_horizons = tuple(int(h) for h in unit_hs)
@@ -445,14 +504,7 @@ class StaticMPC:
         bucket_ctls: list[tuple[list[int], StaticMPC]] = []
         for h_b, idxs_b in buckets_map.items():
             sub_b = batch.select_units(idxs_b)
-            sub_nom = step_responses(
-                sub_b,
-                seg=0,
-                k=0,
-                horizon=h_b,
-                apply_public_perm=True,
-                per_unit_integrator=True,
-            ).to_nominal_model()
+            sub_nom = _commissioning_nominal_model(sub_b, horizon=h_b, per_unit_integrator=True)
             sub_ctl = cls(sub_nom, horizon=h_b, **kwargs)
             sub_ctl.horizon_mode = "per_unit"
             sub_ctl.unit_horizons = (int(h_b),) * len(idxs_b)
@@ -687,7 +739,7 @@ class StaticMPC:
             z_hi=sig["hi_rel"],
             u_lo_rel=sig["u_lo_rel"],
             u_hi_rel=sig["u_hi_rel"],
-            mv_mask=sig["mv_mask"],
+            mv_mask=sig["mv_solve_mask"],
             slew_scale=1.0,
             full_plan=False,
         )
@@ -1039,7 +1091,7 @@ class AdaptiveMPC:
     @classmethod
     def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, auto_horizon: bool = True, **kwargs) -> "AdaptiveMPC":
         eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
-        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+        nom = _commissioning_nominal_model(batch, horizon=eff_h, per_unit_integrator=False)
         return cls(nom, horizon=eff_h, **kwargs)
 
     def _reset_internal(self) -> None:
@@ -1287,7 +1339,7 @@ class AdaptiveMPC:
             z_hi=sig["hi_rel"],
             u_lo_rel=sig["u_lo_rel"],
             u_hi_rel=sig["u_hi_rel"],
-            mv_mask=mv_mask,
+            mv_mask=sig["mv_solve_mask"],
             slew_scale=1.0,
             full_plan=False,
         )
