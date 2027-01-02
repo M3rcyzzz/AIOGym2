@@ -524,6 +524,7 @@ def sample_day1_wired_rich_ticket(
         outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
         wiring_mode_weights=(wm_w if wired else None),
         outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
+        inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
     )
 
 
