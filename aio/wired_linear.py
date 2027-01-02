@@ -461,7 +461,7 @@ def _wired_calm_act_step(
     uc = u + a_plant * sl_eff * mvm
     ut = torch.minimum(torch.maximum(uc, ulo_eff), uhi_eff)
     u = u + torch.minimum(torch.maximum(ut - u, -sl_eff), sl_eff) * mvm
-    drive_cmd_base = torch.where(track_u_drv, u, drive_cmd_base)
+    drive_cmd_base = u
 
     ua = aa * ua + one_m_aa * u
     dl = ua - xv
@@ -942,7 +942,7 @@ def calm_free_response_wired_linear(
                 a_plant = ((u_drive_tgt - u) * inv_sl_nom).clamp(-1.0, 1.0)
                 ut = (u + a_plant * sl_eff_m).clamp(ulo_eff, uhi_eff)
                 u = u + (ut - u).clamp(neg_sl_eff, sl_eff) * mvm
-                drive_cmd_base = torch.where(track_u_drv, u, drive_cmd_base)
+                drive_cmd_base = u
 
                 ua = aa * ua + one_m_aa * u
                 dl = ua - xv

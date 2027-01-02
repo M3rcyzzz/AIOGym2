@@ -163,13 +163,15 @@ def test_issue_839_dynamic_limit_tightening_in_flight_reclamp_and_three_invarian
     assert snaps[472]["mv_pos"][1].item() == pytest.approx(0.215, abs=1e-6)
 
     assert snaps[473]["lo"][0].item() == pytest.approx(0.415625, abs=1e-6)
-    assert snaps[473]["wp_pos"][0].item() == pytest.approx(0.415625, abs=1e-6)
-    assert snaps[473]["wp_pos"][1].item() == pytest.approx(0.215, abs=1e-6)
-
-    # A's write-point jumps ~4.3977 * wp_slew (> 2x!) purely from adoption-time dynamic limit tightening
-    wp_jump_steps = abs(float(snaps[473]["wp_pos"][0].item()) - float(snaps[472]["wp_pos"][0].item())) / wp_slew
-    assert wp_jump_steps == pytest.approx(4.397714, abs=1e-3)
-    assert wp_jump_steps > 2.0
+    # #867: on direct_actuator, mv_write_point_pos stays synced to post-slew next_st_base.u (mv_pos)
+    # for BOTH units (zero 4.4x single-tick jump and zero out-of-bounds freeze), while adoption-time
+    # re-clamping still records last_settled_clipped == True and adopted_cmd == 0.415625 on Unit 0.
+    assert snaps[473]["wp_pos"][0].item() == pytest.approx(0.2606203, abs=1e-6)
+    assert snaps[473]["wp_pos"][1].item() == pytest.approx(0.2606203, abs=1e-6)
+    wp_step_0 = abs(float(snaps[473]["wp_pos"][0].item()) - float(snaps[472]["wp_pos"][0].item())) / wp_slew
+    wp_step_1 = abs(float(snaps[473]["wp_pos"][1].item()) - float(snaps[472]["wp_pos"][1].item())) / wp_slew
+    assert wp_step_0 == pytest.approx(1.0, abs=1e-5)
+    assert wp_step_1 == pytest.approx(1.0, abs=1e-5)
 
     # 2. Invariant (a): issued request step at tick 467 was compliant (0.03 * wp_slew <= 1.0 * wp_slew)
     assert issue_step_ratio_467 is not None
@@ -178,14 +180,16 @@ def test_issue_839_dynamic_limit_tightening_in_flight_reclamp_and_three_invarian
     assert sent_clipped_467 is False
 
     # 3. Invariant (b): adoption re-clamp sets last_settled_clipped == True on A (False on B)
-    #    and lands A's adopted write-point strictly inside current [mv_write_point_lo, mv_write_point_hi]
+    #    and clamps A's adopted_cmd strictly inside current [mv_write_point_lo, mv_write_point_hi]
     assert settled_status_canon_472 == SETTLE_ADOPTED
     assert settled_clipped_canon_472 is not None and settled_clipped_pub_472 is not None
     assert bool(settled_clipped_canon_472[0, canon_mv_idx].item()) is True
     assert bool(settled_clipped_canon_472[1, canon_mv_idx].item()) is False
     assert bool(settled_clipped_pub_472[0, 2].item()) is True
     assert bool(settled_clipped_pub_472[1, 2].item()) is False
-    assert float(snaps[473]["lo"][0].item()) - 1e-6 <= float(snaps[473]["wp_pos"][0].item()) <= float(snaps[473]["hi"][0].item()) + 1e-6
+    assert s.wiring_state is not None
+    assert float(s.wiring_state.adopted_cmd[0, canon_mv_idx].item()) == pytest.approx(0.415625, abs=1e-6)
+    assert float(snaps[473]["lo"][0].item()) - 1e-6 <= float(s.wiring_state.adopted_cmd[0, canon_mv_idx].item()) <= float(snaps[473]["hi"][0].item()) + 1e-6
 
     # 4. Invariant (c): physical valve mv_pos moves by exact 1.0 * mv_slew for BOTH A and B with zero overspeed
     assert snaps[473]["mv_pos"][0].item() == pytest.approx(0.2606203, abs=1e-6)
@@ -291,7 +295,10 @@ def test_issue_850_zero_cmd_return_to_narrowed_bounds_exceeds_mv_slew_within_mv_
                     "mv_achieved",
                     "mv_ach_known",
                     "mv_write_point_pos",
+                    "mv_write_point_lo",
+                    "mv_write_point_hi",
                     "mv_write_point_slew",
+                    "mv_write_point_slew_nom",
                     "mv_pending_count",
                 )
                 snaps[self.k] = {key: float(o[key][4, 2].item()) for key in keys if key in o}
@@ -335,13 +342,20 @@ def test_issue_850_zero_cmd_return_to_narrowed_bounds_exceeds_mv_slew_within_mv_
         assert snaps[45]["mv_ach_known"] == 0.0
         assert "mv_write_point_pos" not in snaps[45]
     else:
-        # Wired direct_actuator (delay 0 or 1): zero in-flight requests, unchanged write-point,
-        # and actual feedback mv_achieved (mv_ach_known == 1) remains distinct from commanded mv_pos.
+        # Wired direct_actuator (delay 0 or 1): zero in-flight requests, write-point tracks
+        # post-slew return-to-bounds in lockstep with commanded mv_pos (#867) and lands strictly
+        # inside [mv_write_point_lo, mv_write_point_hi] at tick 47, while actual feedback
+        # mv_achieved (mv_ach_known == 1) remains distinct from commanded mv_pos.
         wp_44 = snaps[44]["mv_write_point_pos"]
         assert wp_44 == pytest.approx(0.66123325, abs=1e-6)
+        assert snaps[45]["mv_write_point_pos"] == pytest.approx(wp_44, abs=1e-8)
+        assert snaps[46]["mv_write_point_pos"] == pytest.approx(
+            wp_44 - snaps[45]["mv_write_point_slew_nom"], abs=1e-6
+        )
+        assert snaps[47]["mv_write_point_pos"] == pytest.approx(snaps[47]["mv_write_point_hi"], abs=1e-6)
+        assert snaps[47]["mv_write_point_lo"] - 1e-6 <= snaps[47]["mv_write_point_pos"] <= snaps[47]["mv_write_point_hi"] + 1e-6
         for k in (44, 45, 46, 47):
             assert snaps[k]["mv_pending_count"] == 0.0
-            assert snaps[k]["mv_write_point_pos"] == pytest.approx(wp_44, abs=1e-8)
             assert snaps[k]["mv_ach_known"] == 1.0
         assert snaps[46]["mv_achieved"] != pytest.approx(snaps[46]["mv_pos"], abs=1e-3)
         assert abs(snaps[46]["mv_achieved"] - snaps[45]["mv_achieved"]) < snaps[45]["mv_slew"]
