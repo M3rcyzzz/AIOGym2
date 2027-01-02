@@ -3594,7 +3594,6 @@ class RLOOV2Trainer:
         model: M6Policy,
         prefix: Optional[Mapping[str, torch.Tensor]],
         u_base: int,
-        group_size: int,
         k0: int,
         chunk_t: int,
         mb: int,
@@ -3625,8 +3624,7 @@ class RLOOV2Trainer:
                     )["state"].detach()
             assert st_b is not None
             sts.append(st_b)
-        st_u = sts[0] if len(sts) == 1 else _cat_policy_states(sts)
-        return _clone_expand_policy_state(st_u, group_size)
+        return sts[0] if len(sts) == 1 else _cat_policy_states(sts)
 
     @torch.no_grad()
     def _compute_anchor_targets_for_rollout(
@@ -3651,13 +3649,17 @@ class RLOOV2Trainer:
 
         def _eval_ref(ref_model: M6Policy) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
             anc_st = self._build_prefix_state(
-                ref_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+                ref_model, prefix, u_base, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
             )
             ya_l: list[torch.Tensor] = []
             sa_l: list[torch.Tensor] = []
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
-                st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
+                st_m = (
+                    _select_policy_state(anc_st, torch.arange(b0, b1, device=dev, dtype=torch.long) // G)
+                    if anc_st is not None
+                    else None
+                )
                 hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     ao = self._forward_seq_bucketed(
@@ -3671,6 +3673,8 @@ class RLOOV2Trainer:
                 ya_l.append(ao["a_can"].float().cpu())
                 if need_sig_anc:
                     sa_l.append(self._resolve_std(ao["log_std_phys"]).cpu())
+                del st_m, hin, ao
+            del anc_st
             return torch.cat(ya_l, dim=0), (torch.cat(sa_l, dim=0) if need_sig_anc else None)
 
         if self.active_anchor_model is None:
@@ -3737,9 +3741,6 @@ class RLOOV2Trainer:
         was_train = self.model.training
         self.model.eval()
         try:
-            cur_st = self._build_prefix_state(
-                self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
-            )
             y_anc_all, _ = self._compute_anchor_targets_for_rollout(
                 prefix=prefix,
                 obs_feats=obs_feats,
@@ -3754,11 +3755,14 @@ class RLOOV2Trainer:
                 use_b_buck=use_b_buck,
                 need_sig_anc=False,
             )
+            cur_st = self._build_prefix_state(
+                self.model, prefix, u_base, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+            )
             tot = 0.0
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
                 sl = slice(b0, b1)
-                idx = torch.arange(b0, b1, device=dev)
+                u_idx = torch.arange(b0, b1, device=dev, dtype=torch.long) // G
                 hin = tuple(obs_feats[k][sl].to(dev) for k in _SEQ_KEYS)
                 act_m = act_all[sl].to(dev)
                 al = al_all[sl].to(dev)
@@ -3767,11 +3771,12 @@ class RLOOV2Trainer:
                 mb_vmv = (act_m & al[:, :, None]).float().sum()
                 if float(mb_vmv.item()) <= 0.5:
                     continue
+                st_m = _select_policy_state(cur_st, u_idx) if cur_st is not None else None
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     co = self._forward_seq_bucketed(
                         self.model,
                         *hin,
-                        state=(_select_policy_state(cur_st, idx) if cur_st is not None else None),
+                        state=st_m,
                         grad_ckpt=False,
                         compact_ms=use_compact,
                         use_batch_buckets=use_b_buck,
@@ -3790,6 +3795,8 @@ class RLOOV2Trainer:
                     unit_quiet_mask=quiet_mask_sl,
                 )
                 tot += float((l_mb * (mb_vmv / vmv_denom)).item())
+                del st_m, hin, co
+            cur_st = None
             return float(tot)
         finally:
             if was_train:
@@ -4054,12 +4061,10 @@ class RLOOV2Trainer:
 
                 with torch.no_grad():
                     if ep == 0 and k0 > 0 and pol_st_k0_cpu is not None:
-                        st_k0 = _clone_expand_policy_state(
-                            _move_policy_state_to_device(pol_st_k0_cpu, dev), G
-                        )
+                        st_k0 = _move_policy_state_to_device(pol_st_k0_cpu, dev)
                     else:
                         st_k0 = self._build_prefix_state(
-                            self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+                            self.model, prefix, u_base, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
                         )
 
                 for b0 in range(0, bg, mb):
@@ -4077,7 +4082,11 @@ class RLOOV2Trainer:
                         and bool(valid_mv_all[sl, :1].any().item())
                     )
 
-                    st_m = _select_policy_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
+                    st_m = (
+                        _select_policy_state(st_k0, torch.arange(b0, b1, device=dev, dtype=torch.long) // G)
+                        if st_k0 is not None
+                        else None
+                    )
                     hin = tuple(obs_feats[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
                     u_r = rollout["u_raw"][sl].to(dev, non_blocking=True)
                     lp_o = rollout["logp_old"][sl].to(dev, non_blocking=True)
@@ -4216,11 +4225,13 @@ class RLOOV2Trainer:
                     ep_clip_t = ep_clip_t + mb_clip.detach() * scale
                     ep_ent_t = ep_ent_t + l_ent.detach() * scale
                     ep_tot_t = ep_tot_t + loss_mb.detach() * scale
+                    del st_m, hin, out, mu, sig, sig_base, y_cur, lp_mv, lp_n, log_ratio, ratio, l_ppo, l_anc, l_sanc, l_ent, l_defer, loss_mb
 
                 # Check target_kl ONCE per rollout slot instead of every microbatch (eliminates per-mb GPU sync!)
                 if target_kl > 0.0:
                     cur_kl_val = float(ep_kl_t.item())
                     if cur_kl_val > target_kl:
+                        st_k0 = None
                         kl_early_stop = 1
                         kl_abort_val = cur_kl_val
                         aborted_ep = True
@@ -4250,7 +4261,7 @@ class RLOOV2Trainer:
                         d_al = d_al_cpu.to(dev, non_blocking=True)
                         mb_vmv_w = (d_act & d_al[:, :, None]).float().sum()
                         st_d = (
-                            _select_policy_state(st_k0, u_idx_cpu.to(dev) * G)
+                            _select_policy_state(st_k0, u_idx_cpu.to(dev))
                             if st_k0 is not None
                             else None
                         )
@@ -4280,6 +4291,9 @@ class RLOOV2Trainer:
                             any_g = True
                         ep_defer_t = ep_defer_t + l_def_mb.detach() * scale
                         ep_tot_t = ep_tot_t + loss_d.detach() * scale
+                        del st_d, din, out_d, y_def, l_def_mb, loss_d
+
+                st_k0 = None
 
             if aborted_ep:
                 self.optimizer.zero_grad(set_to_none=True)

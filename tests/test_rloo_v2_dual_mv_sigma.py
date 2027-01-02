@@ -433,8 +433,13 @@ def test_exact_ppo_ratio_one_at_epoch0_on_mixed_known_sign_and_dual_mv_batches(
             u_base, G, k0 = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"])
             obs_feats = rollout["obs_features"]
             T = int(obs_feats["cv_feat"].shape[1])
-            st_k0 = tr._build_prefix_state(
-                tr.model, prefix, u_base, G, k0, T, u_base * G, compact_ms=bool(rollout["compact_ms"]), use_batch_buckets=False
+            st_u = tr._build_prefix_state(
+                tr.model, prefix, u_base, k0, T, u_base * G, compact_ms=bool(rollout["compact_ms"]), use_batch_buckets=False
+            )
+            st_k0 = (
+                M6Policy.select_state(st_u, torch.arange(u_base * G, dtype=torch.long) // G)
+                if st_u is not None
+                else None
             )
             hin = tuple(obs_feats[k] for k in _SEQ_KEYS)
             out_seq = tr._forward_seq_bucketed(

@@ -5775,6 +5775,7 @@ class M6Trainer:
         rep_idx = torch.arange(B_u, device=sim_dev, dtype=torch.long).repeat_interleave(G)
         batch_g, state_g = batch.select_units(rep_idx), state.select_units(rep_idx)
         pol_st_g = M6Policy.clone_expand_state(pol_st, G) if pol_st is not None else None
+        pol_st = None
         obs_tr_g, prior_g = _expand_obs_tracker(obs_tr, G), prior_b.repeat_interleave(G, dim=0)
         gauge_g = gauge.repeat_interleave(G) if gauge is not None else None
 
@@ -6087,21 +6088,27 @@ class M6Trainer:
                         st_b = fn(*pin, state=st_b, compact_ms=batch_compact_ms)["state"].detach()
                 assert st_b is not None
                 sts.append(st_b)
-            st_u = sts[0] if len(sts) == 1 else M6Policy.cat_states(sts)
-            return M6Policy.clone_expand_state(st_u, G)
+            return sts[0] if len(sts) == 1 else M6Policy.cat_states(sts)
 
         with torch.no_grad():
             anc_st = _prefix_state(self.anchor_policy.forward_seq)
             ma_l, sa_l = [], []
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
-                st_m = M6Policy.select_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
+                st_m = (
+                    M6Policy.select_state(anc_st, torch.arange(b0, b1, device=dev, dtype=torch.long) // G)
+                    if anc_st is not None
+                    else None
+                )
                 hin = tuple(rollout[k][b0:b1].to(dev) for k in _SEQ_KEYS)
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     ao = self.anchor_policy.forward_seq(*hin, state=st_m, compact_ms=batch_compact_ms)
                 ma_l.append(ao["mu_phys"].float().cpu())
                 sa_l.append(_phase2_std(ao["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max).cpu())
+                del st_m, hin, ao
+            del anc_st
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
+            del ma_l, sa_l
 
         self.policy.train()
         ppo_a = kl_a = ent_a = bc_a = tot_a = gn_a = mu_abs_max = 0.0
@@ -6117,7 +6124,11 @@ class M6Trainer:
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
                 sl = slice(b0, b1)
-                st_m = M6Policy.select_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
+                st_m = (
+                    M6Policy.select_state(st_k0, torch.arange(b0, b1, device=dev, dtype=torch.long) // G)
+                    if st_k0 is not None
+                    else None
+                )
                 hin = tuple(rollout[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
                 u_r, lp_o = rollout["u_raw"][sl].to(dev, non_blocking=True), rollout["lp_old"][sl].to(dev, non_blocking=True)
                 am, al, adv = rollout["act_mask"][sl].to(dev, non_blocking=True), rollout["alive_pre"][sl].to(dev, non_blocking=True), rollout["adv"][sl].to(dev, non_blocking=True)
@@ -6178,7 +6189,9 @@ class M6Trainer:
                 ep_ppo += float(l_ppo.detach().item()); ep_kl += float(l_kl.detach().item())
                 ep_ent += float(l_ent.detach().item()); ep_bc += float(l_bc.detach().item())
                 ep_tot += float(loss_mb.detach().item())
+                del st_m, hin, out, mu, sig, mu_lp, sig_lp, lp_n, ratio, kl_raw, l_ppo, l_kl, l_ent, l_bc, loss_mb
 
+            st_k0 = None
             gn = 0.0
             if any_g:
                 gn = _clip_m6_grads(self.optimizer, float(cfg.grad_clip))
@@ -6549,6 +6562,8 @@ class M6Trainer:
                     loss_c.backward()
                     any_cg = True
                 ep_val += float(l_val.detach().item())
+                del st_c, cin, v_pred, l_val, loss_c
+            cst_k0 = None
             if cep == n_cep - 1:
                 v_pred_last = torch.cat(vp_l, dim=0)
             cgn = 0.0
@@ -6620,7 +6635,10 @@ class M6Trainer:
                     ao = self.anchor_policy.forward_seq(*hin, state=st_m, compact_ms=batch_compact_ms)
                 ma_l.append(ao["mu_phys"].float().cpu())
                 sa_l.append(_phase2_std(ao["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max).cpu())
+                del st_m, hin, ao
+            del anc_st
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
+            del ma_l, sa_l
 
         self.policy.train()
         use_sel_bce = use_aux and self.m6_cfg.selective_graph and (float(cfg.sel_bce_coef) > 0.0)
@@ -6724,7 +6742,9 @@ class M6Trainer:
                 ep_ppo += float(l_ppo.detach().item()); ep_kl += float(l_kl.detach().item())
                 ep_ent += float(l_ent.detach().item()); ep_aux += float(l_aux.detach().item()) * w
                 ep_tot += float(loss_mb.detach().item())
+                del st_m, hin, out, ap, mu, sig, lp_n, ratio, kl_raw, l_ppo, l_kl, l_ent, l_aux, l_sel_bce, loss_mb
 
+            st_k0 = None
             gn = 0.0
             if any_g:
                 gn = _clip_m6_grads(self.optimizer, float(cfg.grad_clip))
