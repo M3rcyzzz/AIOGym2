@@ -1359,7 +1359,7 @@ export function TrainCurves({
         )}
       </div>
 
-      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+      <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
         <EvalPanel evalPoints={evalPts} trainPoints={trainPts} run={activeRun} benchRefs={status.bench_refs} tr={tr} />
         <DynamicsPanel trainPoints={trainPts} run={activeRun} tr={tr} />
       </div>

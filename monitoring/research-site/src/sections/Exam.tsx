@@ -534,7 +534,7 @@ export function Exam({ p }: { p: Progress | null }) {
   const hasLineage = Boolean(curveList.length || summaryTables.length)
 
   return (
-    <Section id="exam" index="03" title={tr("Benchmark scores", "模型跑分")}>
+    <Section id="exam" index="04" title={tr("Benchmark scores", "模型跑分")}>
       <p className="mb-4 max-w-[900px] text-sm leading-relaxed text-foreground/80">
         {p.exam_note
           ? tr(p.exam_note.en, p.exam_note.zh)

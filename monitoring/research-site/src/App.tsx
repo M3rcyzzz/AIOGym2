@@ -12,6 +12,7 @@ import { brief, when } from "@/lib/format"
 import { Now } from "@/sections/Now"
 import { Insights } from "@/sections/Insights"
 import { Method } from "@/sections/Method"
+import { Heuristic } from "@/sections/Heuristic"
 import { Exam } from "@/sections/Exam"
 
 /* where the model is published: the notes' links (Hugging Face, ModelScope), or the single url of older notes */
@@ -128,6 +129,31 @@ export function App() {
   const { tr, pick, lang } = useLang()
   const { data: p, error } = useJSON<Progress>("progress.json")
   const latest = p?.timeline?.[0]
+  // The static entry page has no section anchors until React mounts. Account
+  // for the changing height of live training content above a shared HL link.
+  React.useLayoutEffect(() => {
+    if (window.location.hash !== "#hl") return
+    const section = document.getElementById("hl")
+    if (!section) return
+    const align = () => {
+      if (window.location.hash === "#hl") section.scrollIntoView({ behavior: "instant" })
+    }
+    const observer = new ResizeObserver(align)
+    for (const child of document.querySelectorAll("main > section")) {
+      if (child === section) break
+      observer.observe(child)
+    }
+    const stop = () => observer.disconnect()
+    const events = ["pointerdown", "touchstart", "wheel", "keydown", "hashchange"]
+    events.forEach(event => window.addEventListener(event, stop, { once: true }))
+    const timer = window.setTimeout(stop, 10000)
+    align()
+    return () => {
+      stop()
+      window.clearTimeout(timer)
+      events.forEach(event => window.removeEventListener(event, stop))
+    }
+  }, [])
   return (
     <TooltipProvider delayDuration={200}>
       <a href="#tasks" className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2">{tr("Skip to content", "跳到正文")}</a>
@@ -149,6 +175,9 @@ export function App() {
                 "单一共享神经网络直接根据运行历史与实时仪表读数调节多变量工业过程，无需阶跃测试、系统辨识或在线 MPC 求解器。下方展示实时训练进展、网络架构、训练方法，以及在 AIOGym Bench 上与静态模型 MPC 的跑分对照。",
               )}
             </p>
+            <a href="#hl" className="mt-2 inline-flex items-center gap-1 text-sm font-medium text-ok underline-offset-4 hover:underline">
+              {tr("Explore HL-AIO, our non-neural controller →", "另一条研究路线 · 不用神经网络的 HL-AIO →")}
+            </a>
           </div>
 
           <dl className="grid gap-2 text-[13px] text-foreground/85 sm:grid-cols-3">
@@ -183,6 +212,7 @@ export function App() {
         </section>
         <Now p={p} />
         <Method />
+        <Heuristic />
         <Exam p={p} />
         <Insights p={p} />
       </main>
@@ -201,19 +231,19 @@ export function App() {
 
 function Header({ p }: { p: Progress | null }) {
   const { tr, pick, lang, setLang } = useLang()
-  const nav: [string, string][] = [["#tasks", tr("Training", "训练")], ["#method", tr("Method", "方法")], ["#exam", tr("Benchmarks", "跑分")], ["#insights", tr("Findings", "结论")]]
+  const nav: [string, string][] = [["#tasks", tr("Training", "训练")], ["#method", tr("Method", "方法")], ["#hl", tr("HL", "HL 路线")], ["#exam", tr("Benchmarks", "跑分")], ["#insights", tr("Findings", "结论")]]
   return (
     <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-4 px-4 sm:px-6">
         <a href="#" className="flex items-center gap-2 font-semibold">
           <img src="icon.svg" alt="" width="24" height="24" className="rounded-[5px]" />
-          <span>AIOGym</span><span className="hidden text-muted-foreground sm:inline">/ {tr("Research", "研究进展")}</span>
+          <span>AIOGym</span><span className="hidden text-muted-foreground sm:inline md:hidden lg:inline">/ {tr("Research", "研究进展")}</span>
         </a>
-        <nav aria-label={tr("Sections", "章节")} className="ml-2 hidden items-center gap-1 md:flex">
-          {nav.map(([h, t]) => <a key={h} href={h} className="rounded-md px-2.5 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">{t}</a>)}
+        <nav aria-label={tr("Sections", "章节")} className="hidden items-center md:flex lg:ml-2 lg:gap-1">
+          {nav.map(([h, t]) => <a key={h} href={h} className="whitespace-nowrap rounded-md px-1.5 py-1.5 text-sm text-muted-foreground lg:px-2.5 transition-colors hover:bg-accent hover:text-foreground">{t}</a>)}
         </nav>
         <div className="ml-auto flex items-center gap-2">
-          {p && <Badge variant="outline" className="num hidden font-normal text-muted-foreground lg:inline-flex">{tr(`Data ${when(p.generated_at, "en")}`, `数据 ${when(p.generated_at, "zh")}`)}</Badge>}
+          {p && <Badge variant="outline" className="num hidden font-normal text-muted-foreground xl:inline-flex">{tr(`Data ${when(p.generated_at, "en")}`, `数据 ${when(p.generated_at, "zh")}`)}</Badge>}
           {p?.model && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -235,7 +265,7 @@ function Header({ p }: { p: Progress | null }) {
       </div>
       {/* phones: the section links get their own row under the bar */}
       <nav aria-label={tr("Sections", "章节")} className="mx-auto flex h-9 max-w-[1200px] items-center gap-1 border-t px-2 md:hidden">
-        {nav.map(([h, t]) => <a key={h} href={h} className="flex-1 rounded-md py-1.5 text-center text-sm text-muted-foreground hover:bg-accent hover:text-foreground">{t}</a>)}
+        {nav.map(([h, t]) => <a key={h} href={h} className="flex-auto whitespace-nowrap rounded-md py-1.5 text-center text-xs sm:text-sm text-muted-foreground hover:bg-accent hover:text-foreground">{t}</a>)}
       </nav>
     </header>
   )
