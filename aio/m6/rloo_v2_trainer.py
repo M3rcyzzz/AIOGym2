@@ -69,7 +69,11 @@ from aio.m6.curriculum_defs import (
     compute_outer_pi_sp_mask,
 )
 from aio.m6.day1_curriculum import (
+    DAY1_INNER_PI_MISTUNE_PROB,
+    DAY1_OUTER_PI_CERT_PROB,
+    DAY1_OUTER_PI_CROSS_PV_PROB,
     DAY1_WIRED_RICH_PROFILE,
+    DAY1_WIRING_MODE_WEIGHTS,
     sample_day1_wired_rich_ticket,
 )
 from aio.m6.handover_curriculum import (
@@ -1321,6 +1325,7 @@ def _build_continuous_handover_batch(
         device="cpu" if wired else device,
     )
     if wired:
+        use_day1_w = str(cfg.sampling_profile) == DAY1_WIRED_RICH_PROFILE
         m5_stub = M5Ticket(
             step_idx=int(step_idx),
             domain="hflash_linear",
@@ -1339,6 +1344,10 @@ def _build_continuous_handover_batch(
             env_seed=env_seed,
             wo_seed=wo_seed,
             action_seed=env_seed,
+            outer_pi_certified_dir_prob=(DAY1_OUTER_PI_CERT_PROB if use_day1_w else 0.0),
+            wiring_mode_weights=(DAY1_WIRING_MODE_WEIGHTS if use_day1_w else None),
+            outer_pi_cross_pv_cascade_prob=(DAY1_OUTER_PI_CROSS_PV_PROB if use_day1_w else 0.0),
+            inner_pi_mistune_prob=(DAY1_INNER_PI_MISTUNE_PROB if (use_day1_w and not quiet) else 0.0),
         )
         recipe = _build_work_order_recipe(m5_stub, steps=ctrl_steps)
         lin_reg = _sample_linear_builtin_regulators(batch, seed=wo_seed)
@@ -3793,6 +3802,8 @@ class RLOOV2Trainer:
                     quiet_mult=float(cfg.anchor_quiet_mult),
                     quiet_thresh=float(cfg.anchor_quiet_thresh),
                     unit_quiet_mask=quiet_mask_sl,
+                    box_v2_linear=float(getattr(self.m6_cfg, "box_v2_linear", BOX_V2_LINEAR)),
+                    box_v2_cubic=float(getattr(self.m6_cfg, "box_v2_cubic", BOX_V2_CUBIC)),
                 )
                 tot += float((l_mb * (mb_vmv / vmv_denom)).item())
                 del st_m, hin, co
@@ -4175,6 +4186,8 @@ class RLOOV2Trainer:
                             quiet_mult=float(cfg.anchor_quiet_mult),
                             quiet_thresh=float(cfg.anchor_quiet_thresh),
                             unit_quiet_mask=quiet_mask_sl,
+                            box_v2_linear=float(getattr(self.m6_cfg, "box_v2_linear", BOX_V2_LINEAR)),
+                            box_v2_cubic=float(getattr(self.m6_cfg, "box_v2_cubic", BOX_V2_CUBIC)),
                             return_tensors=True,
                         )
                         l_anc = l_anc_raw * w_anc

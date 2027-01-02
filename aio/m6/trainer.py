@@ -15,7 +15,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 import copy
 from dataclasses import asdict, dataclass
-import io, json, math, random, time
+import io, json, math, random, time, warnings
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
@@ -1168,7 +1168,32 @@ def _can_use_compact_ms_from_seq(seq: Mapping[str, Any], *, enabled: bool) -> bo
 
 
 def sample_phase2_ticket(p2_idx: int, cfg: M6TrainConfig) -> SearchTicket:
-    """Deterministic Phase 2 ticket emphasizing blind, wired, mech, comp, mother, faults, 48x20, quiet."""
+    """Deterministic Phase 2 ticket; preserves `day1_wired_rich` parity when configured, else legacy deck."""
+    if str(getattr(cfg, "b3_profile", "legacy")) == DAY1_WIRED_RICH_PROFILE:
+        max_pre = max(int(k) for k in cfg.phase2_prefix_choices) if cfg.phase2_prefix_choices else 128
+        max_b24 = min(int(cfg.phase2_batch_units), max(2, int(cfg.phase2_batch_units) // 2))
+        tkt = sample_day1_wired_rich_ticket(
+            int(p2_idx),
+            base_seed=int(cfg.seed),
+            batch_size=int(cfg.phase2_batch_units),
+            max_batch_24=max_b24,
+            max_batch_48=int(cfg.phase2_max_units_48),
+            max_batch_mech=int(cfg.phase2_max_units_mech),
+            max_prehistory=max(0, max_pre),
+            prefix_choices=cfg.phase2_prefix_choices,
+            use_work_order=bool(cfg.use_work_order),
+            use_mother_graph=bool(cfg.use_mother_graph),
+            include_siso=bool(getattr(cfg, "include_siso", True)),
+            include_stitch=False,
+            exclude_unstable_trip=True,
+            quiet_prob=PHASE1_QUIET_PROB,
+            ticket_id_offset=1_000_000,
+        )
+        if cfg.effective_warm_history_mode == "natural_rich":
+            eff_pm = "quiet_calm" if bool(tkt.quiet) else ("cold_start" if int(tkt.prehistory_steps) <= 0 else "warm_natural")
+            tkt = SearchTicket(**{**asdict(tkt), "prehistory_mode": eff_pm})
+        return tkt
+
     bs = int(cfg.seed) + 77_000
     en_mo = bool(cfg.use_mother_graph) and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0
     dom = str(_deck_pick(_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20, p2_idx, bs, "m6_p2_dom_v1"))
@@ -1281,16 +1306,19 @@ def _compute_rloo_returns_and_advantages(
 def _compute_anchor_returns_and_advantages(
     costs: torch.Tensor, alive_pre: torch.Tensor, G: int, gamma: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact discounted returns and noiseless-anchor (`g=0`) relative advantages."""
+    """Exact discounted returns and noiseless-anchor (`g=0`) relative advantages (alive-masked RMS)."""
     bg, H = costs.shape
     B_u = bg // int(G)
     R = _discounted_returns(costs, gamma)
     Rg = R.reshape(B_u, int(G), H)
-    diff = Rg[:, 1:, :] - Rg[:, :1, :]
-    rms = diff.square().mean(dim=1, keepdim=True).sqrt()
-    adv_exp = torch.where(rms > 1e-6, diff / (rms + 1e-4), torch.zeros_like(diff)).clamp(-5.0, 5.0)
+    a_g = alive_pre.reshape(B_u, int(G), H).to(device=costs.device, dtype=torch.bool)
+    a_exp = a_g[:, 1:, :] & a_g[:, :1, :]
+    diff = torch.where(a_exp, Rg[:, 1:, :] - Rg[:, :1, :], torch.zeros_like(Rg[:, 1:, :]))
+    n_exp = a_exp.float().sum(dim=1, keepdim=True)
+    rms = (diff.square().sum(dim=1, keepdim=True) / n_exp.clamp_min(1.0)).sqrt()
+    adv_exp = torch.where(a_exp & (rms > 1e-6), diff / (rms + 1e-4), torch.zeros_like(diff)).clamp(-5.0, 5.0)
     adv = torch.cat((torch.zeros((B_u, 1, H), device=costs.device, dtype=torch.float32), adv_exp), dim=1)
-    adv = torch.where(alive_pre.reshape(B_u, int(G), H), adv, torch.zeros_like(adv))
+    adv = torch.where(a_g, adv, torch.zeros_like(adv))
     return R, adv.reshape(bg, H)
 
 
@@ -2247,6 +2275,13 @@ class M6Trainer:
                     except Exception:
                         self.aux_heads.uncompile_modules()
         else:
+            if float(self.cfg.phase2_aux_coef) > 0.0:
+                warnings.warn(
+                    f"phase2_aux_coef={self.cfg.phase2_aux_coef} is ignored when phase2_algo={self.cfg.phase2_algo!r}; "
+                    "Phase 2 RLOO drops aux_heads (aux supervision in Phase 2 requires phase2_algo='aac').",
+                    UserWarning,
+                    stacklevel=2,
+                )
             self.aux_heads = None
         self.phase1_teacher_net = None
         self.phase1_frozen_ref_net = None
@@ -5716,7 +5751,20 @@ class M6Trainer:
             B_u, C, M, prob=(float(cfg.gauge_aug_prob) if cfg.gauge_invariance_aug else 0.0),
             seed=((int(cfg.seed) * 1000003) ^ (int(p2_idx) * 31337) ^ 0x47503252), device=dev,
         )
-        ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
+        use_warm_nat = (k0 > 0) and (str(tkt.prehistory_mode) == "warm_natural")
+        use_quiet_calm = (k0 > 0) and (str(tkt.prehistory_mode) == "quiet_calm")
+        warm_gen_p2: Optional[WarmHistoryGenerator] = (
+            WarmHistoryGenerator(
+                B_u, M, steps=k0,
+                seed=int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item()),
+                quiet_mask=bool(tkt.quiet), device=dev,
+            )
+            if use_warm_nat else None
+        )
+        if use_warm_nat or use_quiet_calm:
+            ext_pre_u = torch.ones(B_u, device=dev, dtype=torch.bool)
+        else:
+            ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
         pi_int = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
@@ -5728,7 +5776,8 @@ class M6Trainer:
 
         for k in range(k_fork):
             obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=unpaired)
-            obs_k_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode), gauge)
+            obs_k_m = _mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode)
+            obs_k_aug = apply_gauge_to_obs(obs_k_m, gauge)
             feats = extract_m6_step_features(
                 obs_k_aug, obs_tr, units="normalized",
                 use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
@@ -5745,7 +5794,12 @@ class M6Trainer:
                 a_sim_k = box_v2_to_slew_action(db_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
                 is_ext_k = ext_pre_u if (k < k0 and bool(ext_pre_u.any().item())) else None
                 if is_ext_k is not None:
-                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    if use_quiet_calm:
+                        a_ext = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
+                    elif warm_gen_p2 is not None:
+                        a_ext = warm_gen_p2.act(obs_k_m, k)
+                    else:
+                        a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
                     a_sim_k = torch.where(is_ext_k[:, None], a_ext, a_sim_k)
                 auth_k, clip_k = compute_public_write_auth_and_clip(obs_k, a_sim_k, device=dev, unbatched=False, use_fp64=fp64)
                 exec_k = clip_k * alive_k
@@ -5759,7 +5813,12 @@ class M6Trainer:
             else:
                 a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
                 if k < k0 and bool(ext_pre_u.any().item()):
-                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    if use_quiet_calm:
+                        a_ext = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
+                    elif warm_gen_p2 is not None:
+                        a_ext = warm_gen_p2.act(obs_k_m, k)
+                    else:
+                        a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
                     a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
                 _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
                 exec_k_g = clip_k * alive_k
@@ -5988,6 +6047,7 @@ class M6Trainer:
         rollout: dict[str, Any] = {
             "B_u": B_u, "G": G, "k0": k_fork, "teacher_w": float(teacher_w),
             "compact_ms": bool(p2_compact_ms),
+            "quiet": bool(tkt.quiet),
             "outer_pi_bm": outer_pi_bm.detach().cpu(),
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k_fork > 0 else None),
             **{k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()},
@@ -6026,7 +6086,7 @@ class M6Trainer:
     def phase2_update(self, rollout: dict[str, Any], lr_now: float, teacher_w: Optional[float] = None) -> dict[str, Any]:
         """Chunked PPO-clipped update on horizon `k0..k0+H-1` with per-port anchor KL & optional BC anneal."""
         with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
-            return self._phase2_update_impl(rollout, lr_now, teacher_w)
+            return M6Trainer._phase2_update_impl(self, rollout, lr_now, teacher_w)
 
     def _phase2_update_impl(self, rollout: dict[str, Any], lr_now: float, teacher_w: Optional[float] = None) -> dict[str, Any]:
         assert self.anchor_policy is not None and self.aux_heads is None
@@ -6037,12 +6097,13 @@ class M6Trainer:
         t0 = time.perf_counter()
         B_u, G, k0, prefix = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"]), rollout["prefix"]
         bg, T, C, M = B_u * G, int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
+        is_single_slot = bool(getattr(self.m6_cfg, "single_slot_mv", False))
         batch_compact_ms = (
             True
-            if bool(self.m6_cfg.single_slot_mv)
+            if is_single_slot
             else _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
         )
-        if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+        if (not is_single_slot) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
             batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
         use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg, compact_ms=batch_compact_ms)
         mb = max(
@@ -6159,9 +6220,15 @@ class M6Trainer:
                 ce = float(cfg.phase2_ppo_clip)
                 l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom if has_vs else torch.zeros((), device=dev, dtype=torch.float32)
                 kl_raw = _gaussian_kl(mu, sig, mu0, s0)
-                kl_w = torch.where(outer_pi_sl[:, None, :], float(cfg.phase2_outer_pi_kl_mult), 1.0) * am_f
-                if float(cfg.phase2_quiet_kl_mult) != 1.0:
-                    kl_w = kl_w * torch.where(mu0.abs() < 0.02, float(cfg.phase2_quiet_kl_mult), 1.0)
+                q_mult = float(cfg.phase2_quiet_kl_mult)
+                opi_mult = float(cfg.phase2_outer_pi_kl_mult)
+                if bool(rollout.get("quiet", False)):
+                    kl_mult = torch.full_like(mu0, q_mult)
+                else:
+                    kl_mult = torch.where(mu0.abs() < 0.02, q_mult, 1.0) if q_mult != 1.0 else torch.ones_like(mu0)
+                    if opi_mult != 1.0 or q_mult != 1.0:
+                        kl_mult = torch.where(outer_pi_sl[:, None, :], opi_mult, kl_mult)
+                kl_w = kl_mult * am_f
                 l_kl = (kl_raw * kl_w).sum() / am_denom
                 with torch.no_grad():
                     opi_m, oth_m = (am & outer_pi_sl[:, None, :]).float(), (am & (~outer_pi_sl[:, None, :])).float()
@@ -6252,7 +6319,20 @@ class M6Trainer:
             B_u, C, M, prob=(float(cfg.gauge_aug_prob) if cfg.gauge_invariance_aug else 0.0),
             seed=((int(cfg.seed) * 1000003) ^ (int(p2_idx) * 31337) ^ 0x47503241), device=dev,
         )
-        ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
+        use_warm_nat = (k0 > 0) and (str(tkt.prehistory_mode) == "warm_natural")
+        use_quiet_calm = (k0 > 0) and (str(tkt.prehistory_mode) == "quiet_calm")
+        warm_gen_aac: Optional[WarmHistoryGenerator] = (
+            WarmHistoryGenerator(
+                B_u, M, steps=k0,
+                seed=int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item()),
+                quiet_mask=bool(tkt.quiet), device=dev,
+            )
+            if use_warm_nat else None
+        )
+        if use_warm_nat or use_quiet_calm:
+            ext_pre_u = torch.ones(B_u, device=dev, dtype=torch.bool)
+        else:
+            ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
         pi_int = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
@@ -6266,7 +6346,8 @@ class M6Trainer:
 
         for k in range(k0):
             obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=unpaired)
-            obs_k_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode), gauge)
+            obs_k_m = _mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode)
+            obs_k_aug = apply_gauge_to_obs(obs_k_m, gauge)
             feats = extract_m6_step_features(
                 obs_k_aug, obs_tr,
                 units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew,
@@ -6288,7 +6369,12 @@ class M6Trainer:
                 a_sim_k = box_v2_to_slew_action(db_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
                 is_ext_k = ext_pre_u if bool(ext_pre_u.any().item()) else None
                 if is_ext_k is not None:
-                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    if use_quiet_calm:
+                        a_ext = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
+                    elif warm_gen_aac is not None:
+                        a_ext = warm_gen_aac.act(obs_k_m, k)
+                    else:
+                        a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
                     a_sim_k = torch.where(is_ext_k[:, None], a_ext, a_sim_k)
                 auth_k, clip_k = compute_public_write_auth_and_clip(obs_k, a_sim_k, device=dev, unbatched=False, use_fp64=fp64)
                 exec_k = clip_k * alive_k
@@ -6302,7 +6388,12 @@ class M6Trainer:
             else:
                 a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
                 if bool(ext_pre_u.any().item()):
-                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    if use_quiet_calm:
+                        a_ext = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
+                    elif warm_gen_aac is not None:
+                        a_ext = warm_gen_aac.act(obs_k_m, k)
+                    else:
+                        a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
                     a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
                 _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
                 exec_k_g = clip_k * alive_k
@@ -6447,7 +6538,7 @@ class M6Trainer:
             gamma=float(cfg.phase2_gamma), gae_lambda=float(cfg.phase2_gae_lambda),
         )
         rollout: dict[str, Any] = {
-            "B_u": B_u, "G": 1, "k0": k0, "compact_ms": bool(aac_compact_ms), "outer_pi_bm": outer_pi_bm.detach().cpu(),
+            "B_u": B_u, "G": 1, "k0": k0, "compact_ms": bool(aac_compact_ms), "quiet": bool(tkt.quiet), "outer_pi_bm": outer_pi_bm.detach().cpu(),
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k0 > 0 else None),
             **{k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()},
             "u_raw": torch.stack(ur_l, dim=1).detach().cpu(), "lp_old": torch.stack(lp_l, dim=1).detach().cpu(),
@@ -6688,9 +6779,15 @@ class M6Trainer:
                 ce = float(cfg.phase2_ppo_clip)
                 l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom if has_vs else torch.zeros((), device=dev, dtype=torch.float32)
                 kl_raw = _gaussian_kl(mu, sig, mu0, s0)
-                kl_w = torch.where(outer_pi_sl[:, None, :], float(cfg.phase2_outer_pi_kl_mult), 1.0) * am_f
-                if float(cfg.phase2_quiet_kl_mult) != 1.0:
-                    kl_w = kl_w * torch.where(mu0.abs() < 0.02, float(cfg.phase2_quiet_kl_mult), 1.0)
+                q_mult = float(cfg.phase2_quiet_kl_mult)
+                opi_mult = float(cfg.phase2_outer_pi_kl_mult)
+                if bool(rollout.get("quiet", False)):
+                    kl_mult = torch.full_like(mu0, q_mult)
+                else:
+                    kl_mult = torch.where(mu0.abs() < 0.02, q_mult, 1.0) if q_mult != 1.0 else torch.ones_like(mu0)
+                    if opi_mult != 1.0 or q_mult != 1.0:
+                        kl_mult = torch.where(outer_pi_sl[:, None, :], opi_mult, kl_mult)
+                kl_w = kl_mult * am_f
                 l_kl = (kl_raw * kl_w).sum() / am_denom
                 with torch.no_grad():
                     opi_m, oth_m = (am & outer_pi_sl[:, None, :]).float(), (am & (~outer_pi_sl[:, None, :])).float()
