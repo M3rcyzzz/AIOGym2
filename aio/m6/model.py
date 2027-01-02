@@ -4353,9 +4353,15 @@ def compute_aux_physics_loss(
     masks: Mapping[str, torch.Tensor],
     *,
     plan_coef: float = 0.8,
+    sprof_symlog: bool = True,
     return_metrics: bool = True,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Compute M.2-proven physics aux loss (`5x` unpub edges, `1+4*rhp`, `1+3*frozen/stuck`, `t_rel>=12`)."""
+    """Compute M.2-proven physics aux loss (`5x` unpub edges, `1+4*rhp`, `1+3*frozen/stuck`, `t_rel>=12`).
+
+    When `sprof_symlog=True` (default), applies odd-symmetric `symlog(sprof)` to the `[S4, S16, S48, S128]`
+    step-response profile target so `box_v2` stroke-scaled profiles (up to `+-150`) stay `O(1)` aligned with
+    `log(|keff| + 1e-2)` and `symlog(err_true / in_flight_eff / dist_eff)` instead of dominating `l_aux`.
+    """
     pp, cp, mp = preds["pair_pred"].float(), preds["cv_pred"].float(), preds["mv_pred"].float()
     dev = pp.device
     B, T, C, M, _ = pp.shape
@@ -4378,12 +4384,13 @@ def compute_aux_physics_loss(
     is_fr = targets["is_frozen"].to(dev, torch.float32)
     is_st = targets["is_stuck"].to(dev, torch.float32)
     sprof = targets["sprof"].to(dev, torch.float32)
+    sprof_t = symlog(sprof) if bool(sprof_symlog) else sprof
 
     l_sgn = _wmean(F.smooth_l1_loss(pp[..., 0], sgn_t, reduction="none"), pm_id * torch.where(is_unpub, 5.0, 1.0) * (0.3 + 2.0 * act_k))
     l_logk = _wmean(F.smooth_l1_loss(pp[..., 1], logk_t, reduction="none"), pm_id * act_k * torch.where(is_unpub, 2.5, 1.0))
     l_dead = _wmean(F.smooth_l1_loss(pp[..., 2], targets["dead_norm"].to(dev, torch.float32), reduction="none"), pm_id * hl_cv[..., None] * act_k)
     l_coup = _wmean(F.binary_cross_entropy_with_logits(pp[..., 3], act_k, reduction="none"), pm_id * torch.where(is_unpub, 2.0, 1.0))
-    l_sprof = _wmean(F.smooth_l1_loss(pp[..., 4:8], sprof, reduction="none"), (pm_id * (0.25 + 1.5 * act_k) * torch.where(is_unpub, 2.0, 1.0))[..., None].expand_as(sprof))
+    l_sprof = _wmean(F.smooth_l1_loss(pp[..., 4:8], sprof_t, reduction="none"), (pm_id * (0.25 + 1.5 * act_k) * torch.where(is_unpub, 2.0, 1.0))[..., None].expand_as(sprof_t))
     l_rhp = _wmean(F.binary_cross_entropy_with_logits(pp[..., 8], is_rhp, reduction="none"), pm_id * act_k * (1.0 + 4.0 * is_rhp))
     l_frozen = _wmean(F.binary_cross_entropy_with_logits(cp[..., 0], is_fr, reduction="none"), cm * (1.0 + 3.0 * is_fr))
     l_err = _wmean(F.smooth_l1_loss(cp[..., 1], targets["err_true"].to(dev, torch.float32), reduction="none"), cm)

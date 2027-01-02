@@ -8,7 +8,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import random
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
@@ -51,8 +51,20 @@ from hflash.core.types import (
     view_fields,
 )
 from hflash.plants import prior as PR
-from hflash.wiring import ROLE_OUTER_PI_SP
-from hflash.work_order import HflashWorkOrder, compile_work_order
+from hflash.wiring import (
+    AuthScheduleSpec,
+    ChannelWiringSpec,
+    ROLE_OUTER_PI_SP,
+    ReadbackSpec,
+    compile_wiring_recipe,
+    inspect_batch_port_capabilities,
+)
+from hflash.work_order import (
+    HflashWorkOrder,
+    _apply_slow_sensors,
+    build_auth_schedule_from_seconds,
+    compile_work_order,
+)
 
 try:
     from hflash.plants.mother_graph import (
@@ -260,6 +272,7 @@ class SearchTicket:
     wiring_mode_weights: Optional[tuple[float, ...]] = None
     outer_pi_cross_pv_cascade_prob: float = 0.0
     inner_pi_mistune_prob: float = 0.0
+    matched_wiring_swap: bool = False
 
 
 def _search_slot_domain_and_index(
@@ -1570,6 +1583,259 @@ def build_stitch_batch_for_search_ticket(
     return batch, state, wo_meta
 
 
+def build_matched_wiring_swap_linear_batch(
+    ticket: SearchTicket,
+    *,
+    steps: int,
+    device: Union[str, torch.device] = "cpu",
+) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+    """Build a same-plant matched wiring-mode swapping linear batch under identical batch budget `B`.
+
+    Partitions `B` into `n_groups = B // 3` matched triplets `(3*g+0, 3*g+1, 3*g+2)` sharing
+    BIT-IDENTICAL underlying physical plant dynamics, disturbances, faults, caps, perms, auth
+    schedule, and slow sensors, differing ONLY in per-port wiring role:
+      - `3*g + 0`: `direct`      (`all_direct` -> pure `direct_actuator`)
+      - `3*g + 1`: `outer_pi_sp` (`all_sp` -> pure `outer_pi_sp`)
+      - `3*g + 2`: `mixed`       (`mixed_direct_sp`; 2-way `direct+outer_pi` on even groups,
+                                  3-way `built_in_sp+direct+outer_pi` on odd groups with >=3 active MVs)
+    Any remainder `B % 3` units use the standard wired recipe so total batch size is exact `B`
+    with zero extra rollout compute. Strictly training-side, zero leakage, zero difficulty reduction.
+    """
+    assert ticket.dims is not None
+    B = int(ticket.batch_size)
+    n_groups = B // 3
+    rem = B % 3
+    n_base = n_groups + rem
+    handover_tick = int(ticket.prehistory_steps)
+    control_horizon = int(steps)
+    total_h = handover_tick + control_horizon
+    nseg = 1 if ticket.quiet else min(NSEG, max(4, total_h // 80 + 2))
+    eff_phase_mode = "legacy" if ticket.quiet else "five_regime"
+
+    base_batch = PR.build(
+        n_base,
+        seed=int(ticket.env_seed),
+        dims=ticket.dims,
+        family=ticket.family,
+        device="cpu",
+        dtype=torch.float32,
+        nseg=nseg,
+        dmax=DMAX,
+        permute_slots=True,
+        quiet=bool(ticket.quiet),
+        episode_horizon=(None if ticket.quiet else max(HORIZON, total_h + 32)),
+        event_anchor_tick=(None if ticket.quiet else handover_tick),
+        event_rollout_horizon=(None if ticket.quiet else control_horizon),
+        event_phase_mode=eff_phase_mode,
+    )
+
+    m5_stub = M5Ticket(
+        step_idx=ticket.iter_idx,
+        domain="hflash_linear",
+        domain_draw_idx=ticket.domain_draw_idx,
+        family=ticket.family,
+        shape=ticket.shape,
+        dims=ticket.dims,
+        comp_z=None,
+        comp_topology=ticket.comp_topology,
+        prior_mode=ticket.prior_mode,
+        prehistory_steps=ticket.prehistory_steps,
+        prehistory_mode=ticket.prehistory_mode,
+        quiet=ticket.quiet,
+        use_work_order=True,
+        batch_size=B,
+        env_seed=ticket.env_seed,
+        wo_seed=ticket.wo_seed,
+        action_seed=ticket.search_seed,
+        outer_pi_certified_dir_prob=float(ticket.outer_pi_certified_dir_prob),
+        wiring_mode_weights=ticket.wiring_mode_weights,
+        outer_pi_cross_pv_cascade_prob=float(ticket.outer_pi_cross_pv_cascade_prob),
+        inner_pi_mistune_prob=float(ticket.inner_pi_mistune_prob),
+    )
+    recipe_base = _build_work_order_recipe(m5_stub, steps=control_horizon)
+
+    # Apply slow sensors & auth schedule ONCE on `base_batch` before triplet cloning so all 3
+    # matched wiring variants of physical root `g` share identical sensors, noise seeds, and auth windows.
+    base_uids = tuple(f"mws:{ticket.family}:r{i:04d}:s{int(ticket.wo_seed)}" for i in range(n_base))
+    base_batch = _apply_slow_sensors(base_batch, recipe_base, seed=int(ticket.wo_seed), unit_ids=base_uids)
+
+    expand_list: list[int] = []
+    for g in range(n_groups):
+        expand_list.extend((g, g, g))
+    for r_i in range(rem):
+        expand_list.append(n_groups + r_i)
+    expand_idx_t = torch.tensor(expand_list, dtype=torch.long)
+
+    auth_sched_exp: Optional[AuthScheduleSpec] = None
+    if float(recipe_base.auth_event_prob) > 0.0:
+        auth_base = build_auth_schedule_from_seconds(
+            base_batch,
+            events_per_unit=None,
+            auth_event_prob=recipe_base.auth_event_prob,
+            auth_loss_dur_s_range=recipe_base.auth_loss_dur_s_range,
+            plan_steps=recipe_base.plan_steps,
+            handover_tick=recipe_base.handover_tick,
+            seed=int(ticket.wo_seed),
+            unit_keys=base_uids,
+        )
+        if auth_base is not None:
+            auth_sched_exp = AuthScheduleSpec(
+                active=auth_base.active.index_select(0, expand_idx_t).clone(),
+                kind=auth_base.kind.index_select(0, expand_idx_t).clone(),
+                k0=auth_base.k0.index_select(0, expand_idx_t).clone(),
+                dur=auth_base.dur.index_select(0, expand_idx_t).clone(),
+            )
+
+    exp_batch = base_batch.select_units(expand_list)
+    nmv = int(exp_batch.nmv)
+    caps_all = inspect_batch_port_capabilities(exp_batch)
+
+    stratum_defs: list[tuple[str, tuple[str, ...], Optional[tuple[float, ...]], list[int], list[str]]] = [
+        ("direct", ("all_direct",), None, [3 * g + 0 for g in range(n_groups)], [base_uids[g] for g in range(n_groups)]),
+        ("outer_pi_sp", ("all_sp",), None, [3 * g + 1 for g in range(n_groups)], [base_uids[g] for g in range(n_groups)]),
+        ("mixed", ("mixed_direct_sp",), None, [3 * g + 2 for g in range(n_groups)], [base_uids[g] for g in range(n_groups)]),
+    ]
+    if rem > 0:
+        stratum_defs.append(
+            (
+                "rem",
+                recipe_base.wiring_modes,
+                recipe_base.wiring_mode_weights,
+                list(range(3 * n_groups, B)),
+                [base_uids[n_groups + r_i] for r_i in range(rem)],
+            )
+        )
+
+    per_unit_specs: list[Optional[tuple[ChannelWiringSpec, ...]]] = [None] * B
+    per_unit_mistuned: list[tuple[bool, ...]] = [tuple(False for _ in range(nmv))] * B
+    stratum_per_unit: list[str] = [""] * B
+    combined_bi: dict[tuple[int, int], str] = {}
+    rb_mode = torch.zeros((B, nmv), dtype=torch.long, device="cpu")
+    rb_delay = torch.zeros((B, nmv), dtype=torch.long, device="cpu")
+    rb_stale = torch.zeros((B, nmv), dtype=torch.long, device="cpu")
+    role_counts: dict[str, int] = {}
+    wo_ids: dict[str, str] = {}
+
+    for _s_idx, (s_name, w_modes, w_weights, idx_s, root_keys_s) in enumerate(stratum_defs):
+        if not idx_s:
+            continue
+        sub_b = exp_batch.select_units(idx_s)
+        sub_bi: dict[tuple[int, int], str] = {}
+        if s_name == "mixed":
+            for loc_i, orig_u in enumerate(idx_s):
+                act_ports = [int(c.port_idx) for c in caps_all[orig_u] if c.active]
+                if (loc_i % 2 == 1) and len(act_ports) >= 3:
+                    ranked = sorted(
+                        act_ports,
+                        key=lambda p_i: _mix_hash(int(ticket.wo_seed), loc_i, p_i, "mws_mixed_bi_v1"),
+                    )
+                    p0 = ranked[0]
+                    sub_bi[(loc_i, p0)] = "explicit_inner_pi"
+                    combined_bi[(orig_u, p0)] = "explicit_inner_pi"
+        elif s_name == "rem":
+            rem_bi = _sample_linear_builtin_regulators(sub_b, seed=int(ticket.wo_seed) + 700)
+            if rem_bi:
+                for (loc_i, p_i), impl in rem_bi.items():
+                    sub_bi[(loc_i, p_i)] = impl
+                    combined_bi[(idx_s[loc_i], p_i)] = impl
+
+        recipe_s = replace(
+            recipe_base,
+            partition_family=f"{ticket.family}:mws_{s_name}",
+            wiring_modes=w_modes,
+            wiring_mode_weights=w_weights,
+            auth_event_prob=0.0,
+            slow_sensor_prob=0.0,
+        )
+        # Share the EXACT same `(seed, device_id_keys)` per physical root across `(direct, outer_pi_sp, mixed)`
+        # so every port's exogenous write clock (`period_ticks`, `delay_ticks`, `in_flight_policy`),
+        # `ReadbackSpec` (`mode`, `delay_ticks`, `stale_period_ticks`), and per-port base parameter draws
+        # stay BIT-IDENTICAL across wiring modes — switching ONLY what the wiring mode strictly requires.
+        wo_s = compile_work_order(
+            sub_b,
+            recipe_s,
+            seed=int(ticket.wo_seed),
+            unit_ids=[f"{rk}:{s_name}" for rk in root_keys_s],
+            device_id_keys=root_keys_s,
+            builtin_regulators=(sub_bi if sub_bi else None),
+            calm_reset=bool(ticket.quiet),
+        )
+        wo_ids[s_name] = wo_s.work_order_id
+        ws_s = wo_s.batch.wiring_spec
+        assert ws_s is not None
+        mist_s = wo_s.batch.meta.get("unit_inner_pi_mistuned")
+        for loc_i, orig_u in enumerate(idx_s):
+            stratum_per_unit[orig_u] = s_name
+            per_unit_specs[orig_u] = tuple(ws_s.channel_specs[loc_i])
+            for r_nm in wo_s.unit_wiring_roles[loc_i]:
+                role_counts[r_nm] = role_counts.get(r_nm, 0) + 1
+            if mist_s is not None:
+                per_unit_mistuned[orig_u] = tuple(bool(x) for x in mist_s[loc_i])
+            if ws_s.readback_spec is not None:
+                rb_mode[orig_u] = ws_s.readback_spec.mode[loc_i].detach().cpu()
+                rb_delay[orig_u] = ws_s.readback_spec.delay_ticks[loc_i].detach().cpu()
+                rb_stale[orig_u] = ws_s.readback_spec.stale_period_ticks[loc_i].detach().cpu()
+
+    final_specs: list[tuple[ChannelWiringSpec, ...]] = []
+    for u in range(B):
+        sp_u = per_unit_specs[u]
+        assert sp_u is not None
+        final_specs.append(sp_u)
+
+    max_d = int(rb_delay.max().item()) if rb_delay.numel() > 0 else 0
+    rb_spec = ReadbackSpec(
+        mode=rb_mode,
+        delay_ticks=rb_delay,
+        stale_period_ticks=rb_stale,
+        ring_depth=max(8, max_d + 2),
+    )
+    wired_batch = compile_wiring_recipe(
+        exp_batch,
+        final_specs,
+        builtin_regulators=(combined_bi if combined_bi else None),
+        auth_schedule=auth_sched_exp,
+        readback_spec=rb_spec,
+    )
+    wired_batch.meta = dict(wired_batch.meta)
+    wired_batch.meta["matched_wiring_swap"] = True
+    wired_batch.meta["matched_wiring_groups"] = int(n_groups)
+    wired_batch.meta["matched_wiring_physical_roots"] = int(n_base)
+    wired_batch.meta["matched_wiring_matched_roots"] = int(n_groups)
+    wired_batch.meta["matched_wiring_trajectories"] = int(B)
+    wired_batch.meta["matched_wiring_root_ids"] = list(expand_list)
+    wired_batch.meta["wiring_strata"] = list(stratum_per_unit)
+    wired_batch.meta["work_order_ids"] = wo_ids
+    if any(any(row) for row in per_unit_mistuned):
+        wired_batch.meta["unit_inner_pi_mistuned"] = tuple(per_unit_mistuned)
+
+    state = hflash_reset(wired_batch, calm=bool(ticket.quiet))
+    for k_drop in ("tail", "sub_tails", "mech_tail"):
+        wired_batch.meta.pop(k_drop, None)
+
+    target_dev = torch.device(device)
+    if target_dev.type == "cuda":
+        wired_batch = wired_batch.pin_memory().to(target_dev)
+        state = state.to(target_dev)
+
+    wo_meta: dict[str, Any] = {
+        "wired": True,
+        "matched_wiring_swap": True,
+        "matched_wiring_groups": int(n_groups),
+        "matched_wiring_physical_roots": int(n_base),
+        "matched_wiring_matched_roots": int(n_groups),
+        "matched_wiring_trajectories": int(B),
+        "matched_wiring_root_ids": list(expand_list),
+        "wiring_strata": list(stratum_per_unit),
+        "roles": dict(role_counts),
+        "wiring_role_counts": dict(role_counts),
+        "handover_tick": handover_tick,
+        "control_horizon": control_horizon,
+        "event_phase_mode": eff_phase_mode,
+        "work_order_ids": wo_ids,
+    }
+    return wired_batch, state, wo_meta
+
+
 def build_batch_for_search_ticket(
     ticket: SearchTicket,
     *,
@@ -1579,6 +1845,15 @@ def build_batch_for_search_ticket(
     """Build one canonical Hflash `(ProcessBatch, SimState, wo_meta)` for `SearchTicket`."""
     if ticket.domain == "hflash_stitch":
         return build_stitch_batch_for_search_ticket(ticket, steps=int(steps), device=device)
+    if (
+        ticket.domain == "hflash_linear"
+        and bool(ticket.use_work_order)
+        and bool(ticket.matched_wiring_swap)
+        and int(ticket.batch_size) >= 3
+        and ticket.dims is not None
+        and int(ticket.dims[1]) >= 2
+    ):
+        return build_matched_wiring_swap_linear_batch(ticket, steps=int(steps), device=device)
     if ticket.domain != "hflash_mother":
         m5_ticket = M5Ticket(
             step_idx=ticket.iter_idx,

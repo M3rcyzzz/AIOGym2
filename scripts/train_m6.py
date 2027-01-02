@@ -195,6 +195,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Phase 1 ticket/wiring curriculum profile ('legacy' default 100%% parity; 'day1_wired_rich' Day-1 mixed-wiring + short-lag-majority with full slow/RHP/fast+slow preservation & natural warm history)",
     )
     ap.add_argument(
+        "--matched-wiring-swap-prob", type=float, default=0.0,
+        help="Probability in [0, 1] of compiling wired linear Day-1 batches as same-plant matched (direct, outer_pi_sp, mixed) triplets under identical batch budget",
+    )
+    ap.add_argument(
+        "--b3-all-trip-survival-tiebreak", action=argparse.BooleanOptionalAction, default=False,
+        help="When all 3 Best-of-3 branches trip, supervise on the healthy pre-crash prefix of a meaningfully longer-surviving eligible branch",
+    )
+    ap.add_argument("--b3-survival-margin-steps", type=int, default=16)
+    ap.add_argument("--b3-survival-min-steps", type=int, default=32)
+    ap.add_argument("--b3-survival-crash-tail-steps", type=int, default=16)
+    ap.add_argument("--b3-survival-weight-cap", type=float, default=0.25)
+    ap.add_argument(
         "--warm-history-mode", type=str, default="auto", choices=("auto", "legacy", "natural_rich"),
         help="Pre-handover warm-history excitation generator ('auto' -> natural_rich for day1_wired_rich else legacy; 'natural_rich' enables hflash.warm_history.WarmHistoryGenerator with zero quiet contamination)",
     )
@@ -250,6 +262,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
+    ap.add_argument(
+        "--aux-sprof-symlog", action=argparse.BooleanOptionalAction, default=True,
+        help="Apply odd-symmetric symlog() transform to aux step-response profile targets (l_sprof) so box_v2 stroke scaling stays O(1)",
+    )
     ap.add_argument("--sel-bce-coef", type=float, default=0.25, help="Selective-graph softmax_sink edge routing BCE weight (default 0.25)")
     ap.add_argument("--oracle-replan-every", type=int, default=2)
     ap.add_argument("--oracle-replan-every-stu", type=int, default=1)
@@ -420,6 +436,12 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         cuda_graph_rollout=cuda_graph_rollout,
         b3_fastpath=b3_fastpath,
         b3_allow_cold_dual_oracle=bool(getattr(args, "b3_allow_cold_dual_oracle", False)),
+        b3_all_trip_survival_tiebreak=bool(getattr(args, "b3_all_trip_survival_tiebreak", False)),
+        b3_survival_margin_steps=int(getattr(args, "b3_survival_margin_steps", 16)),
+        b3_survival_min_steps=int(getattr(args, "b3_survival_min_steps", 32)),
+        b3_survival_crash_tail_steps=int(getattr(args, "b3_survival_crash_tail_steps", 16)),
+        b3_survival_weight_cap=float(getattr(args, "b3_survival_weight_cap", 0.25)),
+        matched_wiring_swap_prob=float(getattr(args, "matched_wiring_swap_prob", 0.0)),
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
@@ -443,6 +465,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         update_mem_budget_units_nogc=float(args.update_mem_budget_units_nogc),
         recent_ring_size=int(args.recent_ring_size),
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)),
+        aux_sprof_symlog=bool(getattr(args, "aux_sprof_symlog", True)),
         sel_bce_coef=float(args.sel_bce_coef),
         oracle_replan_every=int(args.oracle_replan_every),
         oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),

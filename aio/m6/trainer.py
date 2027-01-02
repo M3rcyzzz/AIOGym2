@@ -68,6 +68,7 @@ from aio.m6.dual_rollout import (
     compute_dual_outcomes_and_weights,
     compute_dual_pub_flip_telemetry,
     compute_public_target_step_cost,
+    mask_survival_crash_tail,
     pack_dual_trajectory,
     pack_tri_trajectory,
     stack_dual_frames,
@@ -140,8 +141,11 @@ _ORIG_ADAPTIVE_ORACLE_CLS = AdaptiveCausalOracleM2
 _AUX_BUF_KEYS: tuple[str, ...] = (
     "keff", "dead_norm", "sprof", "is_rhp", "is_frozen", "err_true", "in_flight_eff", "dist_eff", "is_stuck",
 )
-_MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv")
-_READOUT_MU_PFX = ("mu_head.3.",)
+_MUON_EXCLUDE = (
+    "mu_head.3.", "latent_readout.delta_a_head.", "log_std_head.",
+    "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv",
+)
+_READOUT_MU_PFX = ("mu_head.3.", "latent_readout.delta_a_head.")
 _READOUT_LS_PFX = ("log_std_head.",)
 _ROUTING_MUON_TOKENS = (
     "edge_pipe.edge_proj.", "edge_pipe.edge_odd_", "edge_pipe.edge_even_",
@@ -358,6 +362,12 @@ class M6TrainConfig:
     cuda_graph_rollout: bool = False
     b3_fastpath: bool = False
     b3_allow_cold_dual_oracle: bool = False
+    b3_all_trip_survival_tiebreak: bool = False
+    b3_survival_margin_steps: int = 16
+    b3_survival_min_steps: int = 32
+    b3_survival_crash_tail_steps: int = 16
+    b3_survival_weight_cap: float = 0.25
+    matched_wiring_swap_prob: float = 0.0
     rma_align_coef: float = 0.0
     phase1_iters: int = 500
     phase1_lr: float = 1.5e-4
@@ -384,6 +394,7 @@ class M6TrainConfig:
     update_mem_budget_units_nogc: float = 60_000.0
     recent_ring_size: int = 12
     aux_coef: float = 0.20
+    aux_sprof_symlog: bool = True
     sel_bce_coef: float = 0.25
     oracle_replan_every: int = 2
     oracle_replan_every_stu: int = 1
@@ -639,6 +650,18 @@ class M6TrainConfig:
             raise ValueError(f"update_mem_budget_units_nogc must be >= 0, got {self.update_mem_budget_units_nogc}")
         if not (math.isfinite(float(self.sel_bce_coef)) and float(self.sel_bce_coef) >= 0.0):
             raise ValueError(f"sel_bce_coef must be finite and >= 0, got {self.sel_bce_coef}")
+        self.aux_sprof_symlog = bool(self.aux_sprof_symlog)
+        if not (math.isfinite(float(self.matched_wiring_swap_prob)) and 0.0 <= float(self.matched_wiring_swap_prob) <= 1.0):
+            raise ValueError(f"matched_wiring_swap_prob must be in [0.0, 1.0], got {self.matched_wiring_swap_prob}")
+        self.matched_wiring_swap_prob = float(self.matched_wiring_swap_prob)
+        self.b3_all_trip_survival_tiebreak = bool(self.b3_all_trip_survival_tiebreak)
+        self.b3_survival_margin_steps = max(1, int(self.b3_survival_margin_steps))
+        self.b3_survival_min_steps = max(1, int(self.b3_survival_min_steps))
+        self.b3_survival_crash_tail_steps = max(0, int(self.b3_survival_crash_tail_steps))
+        _swc = float(self.b3_survival_weight_cap)
+        if not (math.isfinite(_swc) and 0.0 < _swc <= 1.0):
+            raise ValueError(f"b3_survival_weight_cap must be in (0.0, 1.0], got {self.b3_survival_weight_cap}")
+        self.b3_survival_weight_cap = _swc
         self.selective_graph = bool(self.selective_graph)
         if str(self.obs_version) not in VALID_OBS_VERSIONS:
             raise ValueError(f"Unsupported obs_version={self.obs_version!r}; valid: {VALID_OBS_VERSIONS}")
@@ -2440,6 +2463,7 @@ class M6Trainer:
                 exclude_unstable_trip=False,
                 quiet_prob=PHASE1_QUIET_PROB,
                 ticket_id_offset=3_000_000,
+                matched_wiring_swap_prob=float(self.cfg.matched_wiring_swap_prob),
             )
         else:
             tkt = self.ticket_sampler(iter_idx, self.p1_ticket_cfg)
@@ -2843,6 +2867,11 @@ class M6Trainer:
                 skip_tripped_units=True,
                 oracle_cls=ora_cls,
                 allow_cold_dual_oracle=bool(cfg.b3_allow_cold_dual_oracle),
+                all_trip_survival_tiebreak=bool(cfg.b3_all_trip_survival_tiebreak),
+                survival_margin_steps=int(cfg.b3_survival_margin_steps),
+                survival_min_steps=int(cfg.b3_survival_min_steps),
+                survival_crash_tail_steps=int(cfg.b3_survival_crash_tail_steps),
+                survival_weight_cap=float(cfg.b3_survival_weight_cap),
             )
             self._last_b3_fast_stats = ora_stats.to_dict()
             return traj, {
@@ -3242,6 +3271,17 @@ class M6Trainer:
 
         pin_cpu = (dev.type == "cuda") and torch.cuda.is_available()
         c_post = post_fb.get("cost", time_dim=1) if post_fb is not None else torch.zeros((B_comp, 0), device=dev, dtype=torch.float32)
+        if post_fb is not None:
+            ora_all_c = post_fb.get("oracle_a_can", time_dim=1).clone()
+            auth_all_c = post_fb.get("auth_mask", time_dim=1)
+            alive_all_c = post_fb.get("alive", time_dim=1)
+            mm_ctrl_c = post_fb.get("mv_mask", time_dim=1)
+        else:
+            ora_all_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
+            auth_all_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.bool)
+            alive_all_c = torch.zeros((B_comp, 0), device=dev, dtype=torch.bool)
+            mm_ctrl_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
+        alive_steps_comp = alive_all_c.long().sum(dim=1)
         eff_blind_mask = (
             cold_gate.effective_blind_mask(pre_res.blind_unexcited_u, comp.ora_elig_units)
             if cold_gate is not None
@@ -3261,21 +3301,15 @@ class M6Trainer:
             self_anchor=float(cfg.phase1_dual_self_anchor),
             dagger_mult=float(cfg.phase1_dual_dagger_mult),
             use_omni=(use_omni or step_use_fref),
+            alive_steps_comp=alive_steps_comp,
+            all_trip_survival_tiebreak=bool(cfg.b3_all_trip_survival_tiebreak),
+            survival_margin_steps=int(cfg.b3_survival_margin_steps),
+            survival_min_steps=int(cfg.b3_survival_min_steps),
+            survival_weight_cap=float(cfg.b3_survival_weight_cap),
         )
         b3_sel = b3_out.selection
         keep_comp = b3_out.keep_comp_rows
         keep_units = b3_out.keep_units
-
-        if post_fb is not None:
-            ora_all_c = post_fb.get("oracle_a_can", time_dim=1).clone()
-            auth_all_c = post_fb.get("auth_mask", time_dim=1)
-            alive_all_c = post_fb.get("alive", time_dim=1)
-            mm_ctrl_c = post_fb.get("mv_mask", time_dim=1)
-        else:
-            ora_all_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
-            auth_all_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.bool)
-            alive_all_c = torch.zeros((B_comp, 0), device=dev, dtype=torch.bool)
-            mm_ctrl_c = torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
         act_mask_c = auth_all_c & (mm_ctrl_c > 0.5) & alive_all_c[:, :, None]
 
         # Strict H2 + H3 + anti-leak supervision mask on compacted Branch 2 rows `[2*B : 2*B + K]`
@@ -3292,8 +3326,20 @@ class M6Trainer:
                 & (~ucap_c_all)
             )
 
-        if bool(b3_sel.is_all_trip.any().item()):
-            act_mask_c[keep_comp[b3_sel.is_all_trip]] = False
+        unrescued_all_trip = (
+            b3_sel.is_all_trip & (~b3_sel.is_survival_win)
+            if b3_sel.is_survival_win is not None
+            else b3_sel.is_all_trip
+        )
+        if bool(unrescued_all_trip.any().item()):
+            act_mask_c[keep_comp[unrescued_all_trip]] = False
+        mask_survival_crash_tail(
+            act_mask_c,
+            alive_all_c,
+            keep_comp,
+            b3_sel.is_survival_win,
+            crash_tail_steps=int(cfg.b3_survival_crash_tail_steps),
+        )
         if float(cfg.phase1_dual_self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
             act_mask_c[keep_comp[b3_sel.is_stu_win]] = False
 
@@ -3412,7 +3458,12 @@ class M6Trainer:
         if need_aux and t_ctrl > 0:
             is_ora_comp = comp.comp_to_branch == 2
             plan_mask_c = act_mask_c & is_ora_comp[:, None, None]
+            if b3_sel.is_survival_win is not None and bool(b3_sel.is_survival_win.any().item()):
+                plan_mask_c = plan_mask_c.clone()
+                plan_mask_c[keep_comp[b3_sel.is_survival_win]] = False
             traj["plan_mask"] = _to_cpu_pinned(plan_mask_c.index_select(0, keep_comp), pin_cpu)
+        if b3_sel.is_survival_win is not None and bool(b3_sel.is_survival_win.any().item()):
+            traj["is_survival_win"] = _to_cpu_pinned(b3_sel.is_survival_win.to(dtype=torch.bool), pin_cpu)
 
         pair_sim_ticks = 0
         if pair_snap is not None and pair_rng is not None:
@@ -4019,6 +4070,8 @@ class M6Trainer:
             if cold_gate_leg is not None
             else blind_unexcited_u
         )
+        alive_c = stack_tri_frames(alive_l, B_tri)
+        alive_steps_tri = alive_c.long().sum(dim=1)
         b3_sel = compute_best_of_3_outcomes_and_weights(
             costs_stu, safe_stu,
             costs_omni, safe_omni,
@@ -4034,11 +4087,17 @@ class M6Trainer:
             dagger_mult=float(cfg.phase1_dual_dagger_mult),
             use_omni=(use_omni or step_use_fref),
             blind_mask=eff_blind_leg,
+            alive_steps_stu=alive_steps_tri[0::3],
+            alive_steps_omni=alive_steps_tri[1::3],
+            alive_steps_ora=alive_steps_tri[2::3],
+            all_trip_survival_tiebreak=bool(cfg.b3_all_trip_survival_tiebreak),
+            survival_margin_steps=int(cfg.b3_survival_margin_steps),
+            survival_min_steps=int(cfg.b3_survival_min_steps),
+            survival_weight_cap=float(cfg.b3_survival_weight_cap),
         )
 
         ora_all = stack_tri_frames(ora_l, B_tri)
         auth_all = stack_tri_frames(auth_l, B_tri)
-        alive_c = stack_tri_frames(alive_l, B_tri)
         mm_ctrl = stack_tri_frames(seq_buf["mv_mask"][pre:], B_tri)
         act_mask = auth_all & (mm_ctrl > 0.5) & alive_c[:, :, None]
 
@@ -4055,8 +4114,20 @@ class M6Trainer:
             & ora_eligible_u[:, None, None]
         )
 
-        if bool(b3_sel.is_all_trip.any().item()):
-            act_mask[b3_sel.keep_rows[b3_sel.is_all_trip]] = False
+        unrescued_all_trip_leg = (
+            b3_sel.is_all_trip & (~b3_sel.is_survival_win)
+            if b3_sel.is_survival_win is not None
+            else b3_sel.is_all_trip
+        )
+        if bool(unrescued_all_trip_leg.any().item()):
+            act_mask[b3_sel.keep_rows[unrescued_all_trip_leg]] = False
+        mask_survival_crash_tail(
+            act_mask,
+            alive_c,
+            b3_sel.keep_rows,
+            b3_sel.is_survival_win,
+            crash_tail_steps=int(cfg.b3_survival_crash_tail_steps),
+        )
         if float(cfg.phase1_dual_self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
             act_mask[b3_sel.keep_rows[b3_sel.is_stu_win]] = False
 
@@ -4129,14 +4200,20 @@ class M6Trainer:
         dir_known_3[2::3] = art3_ora_bm
 
         aux_in = ({**aux_buf, **({"a_fut": fut_l} if fut_l else {})} if need_aux else {})
-        plan_mask_3 = (act_mask & ((torch.arange(B3, device=dev) % 3) == 2)[:, None, None]) if (need_aux and fut_l) else None
+        if need_aux and fut_l:
+            plan_mask_3: Optional[torch.Tensor] = act_mask & ((torch.arange(B3, device=dev) % 3) == 2)[:, None, None]
+            if b3_sel.is_survival_win is not None and bool(b3_sel.is_survival_win.any().item()):
+                plan_mask_3 = plan_mask_3.clone()
+                plan_mask_3[b3_sel.keep_rows[b3_sel.is_survival_win]] = False
+        else:
+            plan_mask_3 = None
         has_lin_3 = has_lin if has_lin is not None else torch.ones(B3, device=dev, dtype=torch.float32)
         traj = pack_tri_trajectory(
             keep_rows=b3_sel.keep_rows, unit_w=b3_sel.unit_w, b_tri=B_tri, pre_steps=pre,
             seq_buf=seq_buf, oracle_a_can=ora_all, action_mask=act_mask, alive_ctrl=alive_c,
             has_linear=has_lin_3, dir_known=dir_known_3, outer_pi_bm=outer_pi_3,
             aux_targets=aux_in, aux_trusted_mask=(aux_tr_l if aux_tr_l else None),
-            plan_mask=plan_mask_3, pin_cpu=pin_cpu,
+            plan_mask=plan_mask_3, is_survival_win=b3_sel.is_survival_win, pin_cpu=pin_cpu,
         )
         traj["compact_ms"] = bool(ep_compact_ms)
 
@@ -5404,6 +5481,12 @@ class M6Trainer:
                 need_compact_chk = bool(cfg.compact_ms) and ("compact_ms" not in traj)
                 batch_compact_ms = (bool(traj["compact_ms"]) if ("compact_ms" in traj) else False) if bool(cfg.compact_ms) else False
             unit_w_all = traj.get("unit_w")
+            surv_mask_all = traj.get("is_survival_win")
+            has_surv_rows = (
+                unit_w_all is not None
+                and surv_mask_all is not None
+                and bool(surv_mask_all.any().item())
+            )
             if unit_w_all is not None:
                 base_w_all = (
                     traj["action_mask"].float()
@@ -5411,16 +5494,31 @@ class M6Trainer:
                     * torch.where(traj["oracle_a_can"].abs() < 0.02, float(cfg.phase1_quiet_weight), 1.0)
                 )
                 am_sum_t = (base_w_all * unit_w_all[:, None, None]).sum()
-                if bool(cfg.phase1_b3_balanced):
-                    am_denom = am_sum_t.clamp_min(1.0).to(dev)
+                if has_surv_rows:
+                    assert surv_mask_all is not None
+                    is_surv_b = surv_mask_all.to(dtype=torch.bool)
+                    base_w_safe = base_w_all * (~is_surv_b)[:, None, None].float()
+                    safe_sum_t = (base_w_safe * unit_w_all[:, None, None]).sum()
+                    if bool(cfg.phase1_b3_balanced):
+                        am_denom = safe_sum_t.clamp_min(1.0).to(dev)
+                    else:
+                        am_denom = base_w_safe.sum().clamp_min(1.0).to(dev)
+                    # Unweighted batch token denominator so survival scalar down-weights `unit_w <= cap`
+                    # are applied AFTER normalization and NEVER cancel in `b3_balanced` mode.
+                    surv_unw_denom = base_w_all.sum().clamp_min(1.0).to(dev)
                 else:
-                    am_denom = base_w_all.sum().clamp_min(1.0).to(dev)
+                    if bool(cfg.phase1_b3_balanced):
+                        am_denom = am_sum_t.clamp_min(1.0).to(dev)
+                    else:
+                        am_denom = base_w_all.sum().clamp_min(1.0).to(dev)
+                    surv_unw_denom = am_denom
             else:
                 am_sum_t = (
                     traj["action_mask"].float()
                     * torch.where(traj["oracle_a_can"].abs() < 0.02, float(cfg.phase1_quiet_weight), 1.0)
                 ).sum()
                 am_denom = am_sum_t.clamp_min(1.0).to(dev)
+                surv_unw_denom = am_denom
             if need_compact_chk:
                 bad_cmp_t = _bad_compact_ms_tensor(traj).to(device=am_sum_t.device, dtype=am_sum_t.dtype)
                 am_sum_v, bad_cmp_v = torch.stack((am_sum_t, bad_cmp_t)).tolist()
@@ -5550,10 +5648,24 @@ class M6Trainer:
                     )
                     if unit_w_all is not None:
                         am_f = am_f * unit_w_all[sl].to(dev, dtype=torch.float32, non_blocking=True)[:, None, None]
-                    l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
-                    l_rail = 1e-2 * (F.relu(mu_c.abs() - 1.65).square() * am_f).sum() / am_denom
+                    pi_el = F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none")
+                    rail_el = 1e-2 * F.relu(mu_c.abs() - 1.65).square()
+                    if has_surv_rows:
+                        assert surv_mask_all is not None
+                        is_surv_mb = surv_mask_all[sl].to(dev, dtype=torch.bool, non_blocking=True)[:, None, None]
+                        am_f_safe = am_f * (~is_surv_mb).float()
+                        am_f_surv = am_f * is_surv_mb.float()
+                        l_pi = (pi_el * am_f_safe).sum() / am_denom + (pi_el * am_f_surv).sum() / surv_unw_denom
+                        l_rail = (rail_el * am_f_safe).sum() / am_denom + (rail_el * am_f_surv).sum() / surv_unw_denom
+                    else:
+                        l_pi = (pi_el * am_f).sum() / am_denom
+                        l_rail = (rail_el * am_f).sum() / am_denom
                     with torch.no_grad():
-                        l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
+                        z_el = F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none")
+                        if has_surv_rows:
+                            l_z = (z_el * am_f_safe).sum() / am_denom + (z_el * am_f_surv).sum() / surv_unw_denom
+                        else:
+                            l_z = (z_el * am_f).sum() / am_denom
                         big = am & (ora.abs() > 0.05)
                         u_agree_s = u_agree_s + (((a_can * ora) > 0) & big).sum().to(torch.float32)
                         u_agree_n = u_agree_n + big.sum().to(torch.float32)
@@ -5599,6 +5711,7 @@ class M6Trainer:
                              "is_unpub": ~(pair_pr[:, pre:, :, :, 1] > 0.5), "has_linear": hlin,
                              "plan_mask": (traj["plan_mask"][sl].to(dev, non_blocking=True) if "plan_mask" in traj else am)},
                             plan_coef=0.8,
+                            sprof_symlog=bool(cfg.aux_sprof_symlog),
                             return_metrics=False,
                         )
                         u_aux_sgn_s = u_aux_sgn_s + ad["unpub_sgn_acc_t"]
@@ -6810,6 +6923,7 @@ class M6Trainer:
                          "t_rel": t_rel_h,
                          "is_unpub": ~(pair_pr[:, :, :, :, 1] > 0.5), "has_linear": hlin},
                         plan_coef=0.0,
+                        sprof_symlog=bool(cfg.aux_sprof_symlog),
                     )
                     if math.isfinite(ad.get("unpub_sgn_acc", float("nan"))):
                         sgn_accs.append(float(ad["unpub_sgn_acc"]))
@@ -7033,7 +7147,7 @@ class M6Trainer:
                                 row[_dk] = cs[_dk]
                     if cs.get("b3_b_out") is not None:
                         for _bk in (
-                            "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_tie_rate", "b3_all_trip_rate",
+                            "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_tie_rate", "b3_all_trip_rate", "b3_surv_win_rate",
                             "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
                             "b3_op_stu", "b3_op_omni", "b3_op_ora",
                             "b3_trip_stu", "b3_trip_omni", "b3_trip_ora",
