@@ -22,7 +22,7 @@ from aio.m6.b3_fastpath import (
 from aio.m6.curriculum_defs import SearchTicket, compute_outer_pi_sp_mask
 from aio.m6.model import M6Config, M6Policy
 from aio.m6.shape_bucket import pad_m6_seq_inputs, pad_m6_state, unpad_m6_seq_outputs
-from aio.m6.trainer import M6TrainConfig, M6Trainer
+from aio.m6.trainer import M6TrainConfig, M6Trainer, _phase1_is_long_horizon_step
 from aio.m7.deep_policy import M7DeepConfig, M7DeepPolicy, M7DeepState
 from hflash.core.step import observe as hflash_observe
 from hflash.plants import prior as PR
@@ -347,8 +347,14 @@ def test_w45_continuous_2x_tbptt_b3_rollout_seam_and_update(tmp_path: Path, b3_f
         batch_builder=_wired_builder,
     )
 
-    # Step 1: standard 1x segment (no T-BPTT)
-    traj1, cs1 = tr.phase1_collect(1, p_student=0.0)
+    # Within sub-block 0 (`steps 1..2`) with `every=2`, exactly one step is 1x and one step is 2x.
+    lh_flags = [tr._phase1_is_long_horizon_step(s) for s in (1, 2)]
+    assert sum(lh_flags) == 1
+    step_1x = 1 if not lh_flags[0] else 2
+    step_2x = 2 if lh_flags[1] else 1
+
+    # Standard 1x segment (no T-BPTT)
+    traj1, cs1 = tr.phase1_collect(step_1x, p_student=0.0)
     assert cs1["p1_segments"] == 1
     assert cs1["p1_t_ctrl"] == seg_len
     assert int(traj1["cv_feat"].shape[1]) == pre + seg_len
@@ -356,8 +362,8 @@ def test_w45_continuous_2x_tbptt_b3_rollout_seam_and_update(tmp_path: Path, b3_f
     assert "tbptt_init_states" not in traj1
     assert int(cs1["b3_b_out"]) >= 4  # B_tri = 4
 
-    # Step 2: continuous 2x segment at halved batch size B_tri = 2!
-    traj2, cs2 = tr.phase1_collect(2, p_student=0.0)
+    # Continuous 2x segment at halved batch size B_tri = 2!
+    traj2, cs2 = tr.phase1_collect(step_2x, p_student=0.0)
     assert cs2["p1_segments"] == 2
     assert cs2["p1_t_ctrl"] == 2 * seg_len
     assert int(traj2["cv_feat"].shape[1]) == pre + 2 * seg_len
@@ -403,7 +409,7 @@ def test_w45_continuous_2x_tbptt_b3_rollout_seam_and_update(tmp_path: Path, b3_f
     tr.recent_ring.clear()
     tr.recent_ring.append(traj2)
     try:
-        upd = tr.phase1_update(lr_now=1e-4, step=2)
+        upd = tr.phase1_update(lr_now=1e-4, step=step_2x)
     finally:
         tr._forward_seq_fn = orig_fseq
 
@@ -457,14 +463,15 @@ def test_w45_continuous_2x_tbptt_non_b3_standard_and_dual(tmp_path: Path) -> Non
             updates_per_iter=1, aux_coef=0.1, sel_bce_coef=0.0, env_workers=0,
         )
         tr = M6Trainer(cfg, ticket_sampler=_make_fixed_ticket_sampler(batch_size=8, pre=8, wired=False))
-        traj, cs = tr.phase1_collect(2, p_student=0.5)
+        lh_step = next(s for s in (1, 2) if _phase1_is_long_horizon_step(s, 2, cfg.seed))
+        traj, cs = tr.phase1_collect(lh_step, p_student=0.5)
         assert cs["p1_segments"] == 2
         assert cs["p1_t_ctrl"] == 40
         assert int(traj["cv_feat"].shape[1]) == 48
         assert len(traj["tbptt_init_states"]) == 2
         assert traj["tbptt_init_states"][0] is None and traj["tbptt_init_states"][1] is not None
         tr.recent_ring.append(traj)
-        upd = tr.phase1_update(lr_now=1e-4, step=2)
+        upd = tr.phase1_update(lr_now=1e-4, step=lh_step)
         assert torch.isfinite(torch.tensor(upd["loss_total"]))
 
 
@@ -679,7 +686,8 @@ def test_w45_continuous_2x192_384_live_plant_inflight_and_edge_pipe_seam_continu
         ticket_sampler=_make_fixed_ticket_sampler(batch_size=6, pre=pre, wired=True),
         batch_builder=_wired_384_builder,
     )
-    traj, cs = tr.phase1_collect(2, p_student=0.0)
+    lh_step = next(s for s in (1, 2) if _phase1_is_long_horizon_step(s, 2, cfg.seed))
+    traj, cs = tr.phase1_collect(lh_step, p_student=0.0)
     assert recorded_steps == [384], f"Expected HFlash batch built for 384 control steps, got {recorded_steps}"
     assert cs["p1_segments"] == 2 and cs["p1_t_ctrl"] == 384
     assert int(traj["cv_feat"].shape[1]) == pre + 384
@@ -740,8 +748,10 @@ def test_w45_b3_fastpath_vs_legacy_parity_under_tbptt_and_strict_cascade(tmp_pat
     tr_leg = M6Trainer(M6TrainConfig(out_dir=str(tmp_path / "p_leg"), b3_fastpath=False, **base_kw), ticket_sampler=sampler, batch_builder=_builder)
     tr_fp = M6Trainer(M6TrainConfig(out_dir=str(tmp_path / "p_fp"), b3_fastpath=True, **base_kw), ticket_sampler=sampler, batch_builder=_builder)
 
-    traj_leg, cs_leg = tr_leg.phase1_collect(2, p_student=0.0)
-    traj_fp, cs_fp = tr_fp.phase1_collect(2, p_student=0.0)
+    lh_step = next(s for s in (1, 2) if _phase1_is_long_horizon_step(s, 2, int(base_kw["seed"])))
+    traj_leg, cs_leg = tr_leg.phase1_collect(lh_step, p_student=0.0)
+    traj_fp, cs_fp = tr_fp.phase1_collect(lh_step, p_student=0.0)
+    assert cs_leg["p1_segments"] == 2 and cs_fp["p1_segments"] == 2
 
     for k in ("b3_ora_eligible_frac", "b3_ora_win", "b3_cascade_ora_blocked", "b3_blind_ora_blocked", "p1_segments", "p1_t_ctrl"):
         assert cs_fp[k] == pytest.approx(cs_leg[k], abs=1e-6), f"Parity mismatch on {k}: fp={cs_fp[k]} vs leg={cs_leg[k]}"
@@ -750,8 +760,8 @@ def test_w45_b3_fastpath_vs_legacy_parity_under_tbptt_and_strict_cascade(tmp_pat
 
     tr_leg.recent_ring.append(traj_leg)
     tr_fp.recent_ring.append(traj_fp)
-    us_leg = tr_leg.phase1_update(lr_now=1e-4, step=2)
-    us_fp = tr_fp.phase1_update(lr_now=1e-4, step=2)
+    us_leg = tr_leg.phase1_update(lr_now=1e-4, step=lh_step)
+    us_fp = tr_fp.phase1_update(lr_now=1e-4, step=lh_step)
     assert abs(float(us_fp["loss_total"]) - float(us_leg["loss_total"])) < 1e-4
     assert abs(float(us_fp["loss_pi"]) - float(us_leg["loss_pi"])) < 1e-4
 
@@ -786,13 +796,17 @@ def test_w45_train_loop_mixed_horizon_and_cascade_telemetry(tmp_path: Path) -> N
     assert summary["completed_step"] == 2
     rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) == 2
-    # Step 1: standard 1x, uncertified outer_pi_sp blocked!
-    assert "p1_segments" not in rows[0]
-    assert rows[0]["b3_cascade_ora_blocked"] == 4
-    assert rows[0]["b3_ora_eligible_frac"] == pytest.approx(0.0, abs=1e-6)
-    # Step 2: long-horizon 2x at halved batch size B_tri = 2, uncertified outer_pi_sp blocked!
-    assert rows[1]["p1_segments"] == 2
-    assert rows[1]["p1_t_ctrl"] == 32
-    assert rows[1]["b3_cascade_ora_blocked"] == 2
-    assert rows[1]["b3_ora_eligible_frac"] == pytest.approx(0.0, abs=1e-6)
+    lh_flags = [_phase1_is_long_horizon_step(s, 2, cfg.seed) for s in (1, 2)]
+    assert sum(lh_flags) == 1
+    row_1x = rows[0 if not lh_flags[0] else 1]
+    row_2x = rows[1 if lh_flags[1] else 0]
+    # Standard 1x step: uncertified outer_pi_sp blocked!
+    assert "p1_segments" not in row_1x
+    assert row_1x["b3_cascade_ora_blocked"] == 4
+    assert row_1x["b3_ora_eligible_frac"] == pytest.approx(0.0, abs=1e-6)
+    # Long-horizon 2x step at halved batch size B_tri = 2: uncertified outer_pi_sp blocked!
+    assert row_2x["p1_segments"] == 2
+    assert row_2x["p1_t_ctrl"] == 32
+    assert row_2x["b3_cascade_ora_blocked"] == 2
+    assert row_2x["b3_ora_eligible_frac"] == pytest.approx(0.0, abs=1e-6)
 
