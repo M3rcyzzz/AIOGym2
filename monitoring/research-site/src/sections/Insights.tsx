@@ -27,7 +27,7 @@ export function Insights({ p }: { p: Progress | null }) {
     </li>
   )
   return (
-    <Section id="insights" index="04" title={tr("Findings and next steps", "结论与下一步")} aside={<Prov stale={stale ? pick(stale, "text") : undefined}>{tr(`Written ${when(p.notes_as_of, "en")} (UTC+8)`, `写于 ${when(p.notes_as_of, "zh")}（北京时间）`)}</Prov>}>
+    <Section id="insights" index="05" title={tr("Findings and next steps", "结论与下一步")} aside={<Prov stale={stale ? pick(stale, "text") : undefined}>{tr(`Written ${when(p.notes_as_of, "en")} (UTC+8)`, `写于 ${when(p.notes_as_of, "zh")}（北京时间）`)}</Prov>}>
       <div className="grid gap-3 lg:grid-cols-3">
         {cards.map(([k, label], i) => (
           <article key={k} className={i === 2 ? "rounded-[10px] border border-[var(--fx-black)] bg-[var(--fx-black)] p-4 text-white sm:p-5" : "rounded-[10px] border bg-card p-4 sm:p-5"}>
