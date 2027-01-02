@@ -43,8 +43,10 @@ from aio.m2_net import (
     PipeRingCache,
     PolicyStateM2,
 )
+from aio.m6.edge_pipe_v2 import BiCausalEdgePipeState
 from aio.m6.latent_coord_v2 import CascadedMSState
 from aio.m6.model import M6Policy, M6State
+from aio.m7.deep_policy import M7DeepState
 
 # Optimal 9-bucket table for `s6209` (HFlash linear + stitch + mech + comp + mother + continuous N=2..48).
 # Every bucket satisfies C_b >= 2 and M_b >= 2 for compile eligibility (`_m6_compile_shape_ok`).
@@ -712,9 +714,13 @@ def unpad_m6_step_outputs(
     for k, v in out.items():
         if k == "state":
             res[k] = (
-                unpad_m6_state(v, spec, compact_ms=compact_ms)
-                if (unpad_state and isinstance(v, M6State))
-                else v
+                unpad_m7_deep_state(v, spec, compact_ms=compact_ms)
+                if (unpad_state and isinstance(v, M7DeepState))
+                else (
+                    unpad_m6_state(v, spec, compact_ms=compact_ms)
+                    if (unpad_state and isinstance(v, M6State))
+                    else v
+                )
             )
         elif k in ("mu_phys", "log_std_phys", "a_can", "a_pub", "delta_box_can", "delta_box_pub"):
             res[k] = v[:B, :M]
@@ -976,9 +982,13 @@ def unpad_m6_seq_outputs(
     for k, v in out.items():
         if k == "state":
             res[k] = (
-                unpad_m6_state(v, spec, compact_ms=compact_ms)
-                if (unpad_state and isinstance(v, M6State))
-                else v
+                unpad_m7_deep_state(v, spec, compact_ms=compact_ms)
+                if (unpad_state and isinstance(v, M7DeepState))
+                else (
+                    unpad_m6_state(v, spec, compact_ms=compact_ms)
+                    if (unpad_state and isinstance(v, M6State))
+                    else v
+                )
             )
         elif k in ("mu_phys", "log_std_phys", "a_can", "a_pub", "delta_box_can", "delta_box_pub"):
             res[k] = v[:B, :, :M]
@@ -1057,12 +1067,12 @@ def _resolve_state_dual_flag(
 
 
 def pad_m6_state(
-    state: Optional[M6State],
+    state: Optional[Union[M6State, M7DeepState]],
     spec: ShapeBucketSpec,
     *,
     compact_ms: Optional[bool] = None,
-) -> Optional[M6State]:
-    """Pad an `M6State` from `(orig_b, orig_cv, orig_mv)` to `(bucket_b, bucket_cv, bucket_mv)`.
+) -> Optional[Union[M6State, M7DeepState]]:
+    """Pad an `M6State` (or `M7DeepState`) from `(orig_b, orig_cv, orig_mv)` to `(bucket_b, bucket_cv, bucket_mv)`.
 
     Handles BOTH `compact_ms=True` (`Ms = M`) and `compact_ms=False` (`Ms = 2 * M`, properly
     placing `+phys` in `[0:M]` and `-phys` in `[M_b:M_b+M]`), layer-major SDPA-contiguous
@@ -1071,6 +1081,8 @@ def pad_m6_state(
     """
     if state is None or spec.is_exact:
         return state
+    if isinstance(state, M7DeepState):
+        return pad_m7_deep_state(state, spec, compact_ms=compact_ms)
 
     B0, C0, M0 = spec.orig_b, spec.orig_cv, spec.orig_mv
     Bb, Cb, Mb = spec.bucket_b, spec.bucket_cv, spec.bucket_mv
@@ -1144,14 +1156,16 @@ def pad_m6_state(
 
 
 def unpad_m6_state(
-    state: Optional[M6State],
+    state: Optional[Union[M6State, M7DeepState]],
     spec: ShapeBucketSpec,
     *,
     compact_ms: Optional[bool] = None,
-) -> Optional[M6State]:
-    """Unpad a bucketed `M6State` back to `(orig_b, orig_cv, orig_mv)` (zero-copy when exact)."""
+) -> Optional[Union[M6State, M7DeepState]]:
+    """Unpad a bucketed `M6State` (or `M7DeepState`) back to `(orig_b, orig_cv, orig_mv)` (zero-copy when exact)."""
     if state is None or spec.is_exact:
         return state
+    if isinstance(state, M7DeepState):
+        return unpad_m7_deep_state(state, spec, compact_ms=compact_ms)
 
     B0, C0, M0 = spec.orig_b, spec.orig_cv, spec.orig_mv
     Bb, Cb, Mb = spec.bucket_b, spec.bucket_cv, spec.bucket_mv
@@ -1216,6 +1230,206 @@ def unpad_m6_state(
         t_min_filled=state.t_min_filled,
         ms_cv_state=ms_cv_state,
         ms_mv_state=ms_mv_state,
+    )
+
+
+def pad_m7_deep_state(
+    state: Optional[M7DeepState],
+    spec: ShapeBucketSpec,
+    *,
+    compact_ms: Optional[bool] = None,
+) -> Optional[M7DeepState]:
+    """Pad an `M7DeepState` from `(orig_b, orig_cv, orig_mv)` to `(bucket_b, bucket_cv, bucket_mv)`.
+
+    Handles BOTH `compact_ms=True` (`Ms = M`) and `compact_ms=False` (`Ms = 2 * M`), layer-major
+    SDPA-contiguous `t_k_ring` / `t_v_ring`, combined-node `CascadedMSState`, and all 20
+    `BiCausalEdgePipeState` EMA + circular lag ring tensors. Zero-copy when exact; zero `.item()` syncs.
+    """
+    if state is None or spec.is_exact:
+        return state
+
+    B0, C0, M0 = spec.orig_b, spec.orig_cv, spec.orig_mv
+    Bb, Cb, Mb = spec.bucket_b, spec.bucket_cv, spec.bucket_mv
+    pb, pc = Bb - B0, Cb - C0
+
+    es = state.edge_state
+    st_b, st_c, st_ms = int(es.fwd_num_f.shape[0]), int(es.fwd_num_f.shape[1]), int(es.fwd_num_f.shape[2])
+    if st_b != B0 or st_c != C0:
+        raise ValueError(f"pad_m7_deep_state: expected state (B={B0}, C={C0}), got (B={st_b}, C={st_c})")
+    is_dual = _resolve_state_dual_flag(st_ms, M0, compact_ms=compact_ms, ctx="pad_m7_deep_state")
+
+    gru_h = _pad_node_axis(state.gru_h, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, pad_b=pb)
+    prev_h = _pad_node_axis(state.prev_h, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, pad_b=pb)
+    ms_state = (
+        CascadedMSState(
+            e1=_pad_node_axis(state.ms_state.e1, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, pad_b=pb),
+            e2=_pad_node_axis(state.ms_state.e2, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, pad_b=pb),
+        )
+        if state.ms_state is not None
+        else None
+    )
+    has_prev = _pad_dims(state.has_prev, {0: pb}, fill_value=False)
+
+    def _pad_cm(t: torch.Tensor) -> torch.Tensor:
+        return _pad_mv_slots_axis(_pad_dims(t, {1: pc}, fill_value=0.0), M0, Mb, axis=2, is_dual=is_dual, pad_b=pb)
+
+    def _pad_c(t: torch.Tensor) -> torch.Tensor:
+        return _pad_dims(t, {0: pb, 1: pc}, fill_value=0.0)
+
+    def _pad_m(t: torch.Tensor) -> torch.Tensor:
+        return _pad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, pad_b=pb)
+
+    edge_state = BiCausalEdgePipeState(
+        fwd_num_f=_pad_cm(es.fwd_num_f),
+        fwd_sq_f=_pad_c(es.fwd_sq_f),
+        fwd_sk_f=_pad_m(es.fwd_sk_f),
+        fwd_w_f=_pad_m(es.fwd_w_f),
+        fwd_num_s=_pad_cm(es.fwd_num_s),
+        fwd_sq_s=_pad_cm(es.fwd_sq_s),
+        fwd_sk_s=_pad_m(es.fwd_sk_s),
+        fwd_w_s=_pad_m(es.fwd_w_s),
+        rev_num_f=_pad_cm(es.rev_num_f),
+        rev_sq_f=_pad_m(es.rev_sq_f),
+        rev_sk_f=_pad_c(es.rev_sk_f),
+        rev_w_f=_pad_m(es.rev_w_f),
+        rev_num_s=_pad_cm(es.rev_num_s),
+        rev_sq_s=_pad_m(es.rev_sq_s),
+        rev_sk_s=_pad_cm(es.rev_sk_s),
+        rev_w_s=_pad_m(es.rev_w_s),
+        k_mv_ring=_pad_m(es.k_mv_ring),
+        pipe_ring=_pad_m(es.pipe_ring),
+        exc_ring=_pad_m(es.exc_ring),
+        k_cv_ring=_pad_c(es.k_cv_ring),
+        ptr=es.ptr,
+        filled=es.filled,
+        rev_ptr=es.rev_ptr,
+        rev_filled=es.rev_filled,
+    )
+
+    def _pad_kv(ring: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if ring is None:
+            return None
+        lm = ring.transpose(0, 1)
+        lm_p = _pad_node_axis(lm, C0, M0, Cb, Mb, axis=2, is_dual=is_dual, pad_b=pb, batch_axis=1)
+        return lm_p.contiguous().transpose(0, 1)
+
+    t_k_ring = _pad_kv(state.t_k_ring)
+    t_v_ring = _pad_kv(state.t_v_ring)
+    t_filled = (
+        _pad_dims(state.t_filled, {0: pb}, fill_value=int(state.t_min_filled))
+        if state.t_filled is not None
+        else None
+    )
+
+    return M7DeepState(
+        gru_h=gru_h,
+        prev_h=prev_h,
+        ms_state=ms_state,
+        edge_state=edge_state,
+        has_prev=has_prev,
+        step_count=state.step_count,
+        t_k_ring=t_k_ring,
+        t_v_ring=t_v_ring,
+        t_filled=t_filled,
+        t_ptr=state.t_ptr,
+        t_all_full=state.t_all_full,
+        t_min_filled=state.t_min_filled,
+        t_max_filled=state.t_max_filled,
+    )
+
+
+def unpad_m7_deep_state(
+    state: Optional[M7DeepState],
+    spec: ShapeBucketSpec,
+    *,
+    compact_ms: Optional[bool] = None,
+) -> Optional[M7DeepState]:
+    """Unpad a bucketed `M7DeepState` back to `(orig_b, orig_cv, orig_mv)` (zero-copy when exact)."""
+    if state is None or spec.is_exact:
+        return state
+
+    B0, C0, M0 = spec.orig_b, spec.orig_cv, spec.orig_mv
+    Bb, Cb, Mb = spec.bucket_b, spec.bucket_cv, spec.bucket_mv
+
+    es = state.edge_state
+    st_b, st_c, st_ms = int(es.fwd_num_f.shape[0]), int(es.fwd_num_f.shape[1]), int(es.fwd_num_f.shape[2])
+    if st_b != Bb or st_c != Cb:
+        raise ValueError(f"unpad_m7_deep_state: expected bucket state (B={Bb}, C={Cb}), got (B={st_b}, C={st_c})")
+    is_dual = _resolve_state_dual_flag(st_ms, Mb, compact_ms=compact_ms, ctx="unpad_m7_deep_state")
+
+    gru_h = _unpad_node_axis(state.gru_h, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous()
+    prev_h = _unpad_node_axis(state.prev_h, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous()
+    ms_state = (
+        CascadedMSState(
+            e1=_unpad_node_axis(state.ms_state.e1, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous(),
+            e2=_unpad_node_axis(state.ms_state.e2, C0, M0, Cb, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous(),
+        )
+        if state.ms_state is not None
+        else None
+    )
+    has_prev = state.has_prev[:B0].contiguous()
+
+    def _unpad_cm(t: torch.Tensor) -> torch.Tensor:
+        return _unpad_mv_slots_axis(t[:, :C0], M0, Mb, axis=2, is_dual=is_dual, orig_b=B0).contiguous()
+
+    def _unpad_c(t: torch.Tensor) -> torch.Tensor:
+        return t[:B0, :C0].contiguous()
+
+    def _unpad_m(t: torch.Tensor) -> torch.Tensor:
+        return _unpad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous()
+
+    edge_state = BiCausalEdgePipeState(
+        fwd_num_f=_unpad_cm(es.fwd_num_f),
+        fwd_sq_f=_unpad_c(es.fwd_sq_f),
+        fwd_sk_f=_unpad_m(es.fwd_sk_f),
+        fwd_w_f=_unpad_m(es.fwd_w_f),
+        fwd_num_s=_unpad_cm(es.fwd_num_s),
+        fwd_sq_s=_unpad_cm(es.fwd_sq_s),
+        fwd_sk_s=_unpad_m(es.fwd_sk_s),
+        fwd_w_s=_unpad_m(es.fwd_w_s),
+        rev_num_f=_unpad_cm(es.rev_num_f),
+        rev_sq_f=_unpad_m(es.rev_sq_f),
+        rev_sk_f=_unpad_c(es.rev_sk_f),
+        rev_w_f=_unpad_m(es.rev_w_f),
+        rev_num_s=_unpad_cm(es.rev_num_s),
+        rev_sq_s=_unpad_m(es.rev_sq_s),
+        rev_sk_s=_unpad_cm(es.rev_sk_s),
+        rev_w_s=_unpad_m(es.rev_w_s),
+        k_mv_ring=_unpad_m(es.k_mv_ring),
+        pipe_ring=_unpad_m(es.pipe_ring),
+        exc_ring=_unpad_m(es.exc_ring),
+        k_cv_ring=_unpad_c(es.k_cv_ring),
+        ptr=es.ptr,
+        filled=es.filled,
+        rev_ptr=es.rev_ptr,
+        rev_filled=es.rev_filled,
+    )
+
+    def _unpad_kv(ring: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if ring is None:
+            return None
+        lm = ring.transpose(0, 1)
+        lm_u = _unpad_node_axis(lm, C0, M0, Cb, Mb, axis=2, is_dual=is_dual, orig_b=B0, batch_axis=1)
+        return lm_u.contiguous().transpose(0, 1)
+
+    t_k_ring = _unpad_kv(state.t_k_ring)
+    t_v_ring = _unpad_kv(state.t_v_ring)
+    t_filled = state.t_filled[:B0].contiguous() if state.t_filled is not None else None
+
+    return M7DeepState(
+        gru_h=gru_h,
+        prev_h=prev_h,
+        ms_state=ms_state,
+        edge_state=edge_state,
+        has_prev=has_prev,
+        step_count=state.step_count,
+        t_k_ring=t_k_ring,
+        t_v_ring=t_v_ring,
+        t_filled=t_filled,
+        t_ptr=state.t_ptr,
+        t_all_full=state.t_all_full,
+        t_min_filled=state.t_min_filled,
+        t_max_filled=state.t_max_filled,
     )
 
 
@@ -1775,6 +1989,7 @@ __all__ = [
     "pad_m6_seq_inputs",
     "pad_m6_state",
     "pad_m6_step_inputs",
+    "pad_m7_deep_state",
     "resolve_batch_bucket",
     "resolve_shape_bucket",
     "summarize_bucket_coverage",
@@ -1784,4 +1999,5 @@ __all__ = [
     "unpad_m6_seq_outputs",
     "unpad_m6_state",
     "unpad_m6_step_outputs",
+    "unpad_m7_deep_state",
 ]

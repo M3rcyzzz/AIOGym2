@@ -75,6 +75,7 @@ from aio.m2_net import (
     PolicyStateM2,
     resolve_mv_unit_slew,
 )
+from aio.m6.edge_pipe_v2 import BiCausalEdgePipeState
 from aio.m6.latent_coord_v2 import CascadedMSState
 from aio.m6.model import (
     CF_M6,
@@ -88,6 +89,17 @@ from aio.m6.model import (
     slew_action_to_box_v2,
     y_to_box_v2,
 )
+from aio.m7.deep_policy import M7DeepPolicy, M7DeepState
+
+
+def _has_inductor_triton() -> bool:
+    """Return True iff TorchInductor can use Triton on CUDA (False on Windows / non-Triton builds)."""
+    try:
+        from torch._inductor.utils import has_triton
+
+        return bool(has_triton())
+    except Exception:
+        return False
 
 StepperBackend = Literal["auto", "cudagraph", "reduce-overhead", "aot_eager", "inductor", "eager"]
 PackerObsVersion = Literal["clean_v2", "clean_v3", "m2_legacy", "m2_teacher"]
@@ -728,6 +740,10 @@ class _M6StepBucket:
                     _configure_m6_dynamo()
                     compile_mode = "reduce-overhead" if target == "reduce-overhead" else "default"
                     if self.device.type == "cuda":
+                        if not _has_inductor_triton():
+                            self.fallback_reason = "Inductor CUDA requires Triton (unavailable on this host); falling back to eager"
+                            self.effective_backend = "eager"
+                            return
                         self._exec_fn = torch.compile(
                             self._raw_step_fn,
                             mode=compile_mode,
@@ -883,6 +899,7 @@ class CompiledStepCache:
         warmup_steps: int = 3,
         fullgraph: bool = False,
         share_graph_pool: bool = True,
+        graph_pool: Optional[Any] = None,
         cuda_api: Optional[Any] = None,
     ) -> None:
         if int(max_size) < 1:
@@ -894,7 +911,7 @@ class CompiledStepCache:
         self.fullgraph: bool = bool(fullgraph)
         self.share_graph_pool: bool = bool(share_graph_pool)
         self._cuda_api = cuda_api
-        self._graph_pool: Optional[Any] = None
+        self._graph_pool: Optional[Any] = graph_pool
         self._cache: OrderedDict[StepBucketKey, _M6StepBucket] = OrderedDict()
 
         self.hits: int = 0
@@ -1014,6 +1031,7 @@ class CUDAGraphM6Stepper:
         fullgraph: bool = False,
         autocast_dtype: Optional[torch.dtype] = None,
         share_graph_pool: bool = True,
+        graph_pool: Optional[Any] = None,
         cuda_api: Optional[Any] = None,
     ) -> None:
         if not isinstance(policy, M6Policy):
@@ -1027,6 +1045,7 @@ class CUDAGraphM6Stepper:
             warmup_steps=warmup_steps,
             fullgraph=fullgraph,
             share_graph_pool=share_graph_pool,
+            graph_pool=graph_pool,
             cuda_api=cuda_api,
         )
         self._active_key: Optional[StepBucketKey] = None
@@ -1242,6 +1261,1057 @@ class CUDAGraphM6Stepper:
         output_keys: Optional[Sequence[str]] = None,
     ) -> dict[str, torch.Tensor]:
         """Run one zero-allocation step (`clone_outputs=False`) and record into `frame_buffer[tick_idx]`."""
+        out = self.step(
+            cv_feat, mv_feat, pair_prior, cv_mask, mv_mask, s_sign, dual_mv,
+            compact_ms=compact_ms,
+            reset_mask=reset_mask,
+            return_state=False,
+            clone_outputs=False,
+        )
+        if record_inputs:
+            for nm, val in (
+                ("cv_feat", cv_feat),
+                ("mv_feat", mv_feat),
+                ("pair_prior", pair_prior),
+                ("cv_mask", cv_mask),
+                ("mv_mask", mv_mask),
+                ("s_sign", s_sign),
+                ("dual_mv", dual_mv),
+            ):
+                if frame_buffer.has_field(nm):
+                    frame_buffer.write(nm, tick_idx, val)
+        keys_to_write = output_keys if output_keys is not None else tuple(out.keys())
+        for nm in keys_to_write:
+            if nm in out and frame_buffer.has_field(nm):
+                frame_buffer.write(nm, tick_idx, out[nm])
+        return out
+
+
+# ==============================================================================
+# 2b. Zero-Sync CUDA-Graph / Compiled Rollout Stepper for `M7DeepPolicy`
+# ==============================================================================
+class M7DeepStepBucketKey(NamedTuple):
+    """LRU cache key for static-bucketed `M7DeepPolicy` rollout execution."""
+
+    batch_size: int
+    n_cv: int
+    n_mv: int
+    compact_ms: bool
+    dtype: torch.dtype
+    use_temporal: bool
+    use_cascaded_ms: bool
+    autocast_dtype: Optional[torch.dtype] = None
+
+
+class TensorCursorRingBridgeM7Deep:
+    """Fixed-address GPU state & ring-cursor bridge for static CUDA-Graph `M7DeepPolicy.step`.
+
+    GPU `step_meta` layout (`int64`, shape `(6,)`):
+      - `step_meta[0]`: `ptr` in `[0, max_lag]` (forward edge/pipe ring write cursor)
+      - `step_meta[1]`: `filled` in `[0, max_lag]` (forward ring valid history count)
+      - `step_meta[2]`: `rev_ptr` in `[0, max_rev_lag]` (reverse ring write cursor)
+      - `step_meta[3]`: `rev_filled` in `[0, max_rev_lag]` (reverse ring valid history count)
+      - `step_meta[4]`: `t_ptr` in `[0, temp_window - 1]` (temporal KV ring write cursor; 0 if disabled)
+      - `step_meta[5]`: `step_count` in `[0, inf)` (monotone RoPE step position `t0`)
+    """
+
+    def __init__(
+        self,
+        policy: M7DeepPolicy,
+        batch_size: int,
+        n_cv: int,
+        n_mv: int,
+        *,
+        compact_ms: bool,
+        device: torch.device,
+        kv_dtype: torch.dtype,
+    ) -> None:
+        cfg = policy.cfg
+        ep = policy.edge_pipe
+        self.batch_size: int = int(batch_size)
+        self.n_cv: int = int(n_cv)
+        self.n_mv: int = int(n_mv)
+        self.compact_ms: bool = bool(compact_ms)
+        self.m_slots: int = self.n_mv if self.compact_ms else (2 * self.n_mv)
+        self.n_nodes: int = self.n_cv + self.m_slots
+        self.device: torch.device = torch.device(device)
+        self.kv_dtype: torch.dtype = kv_dtype
+
+        self.d_ch: int = int(cfg.d_ch)
+        self.max_lag: int = int(ep.max_lag)
+        self.w_fwd: int = self.max_lag + 1
+        self.max_rev_lag: int = int(ep.max_rev_lag)
+        self.w_rev: int = self.max_rev_lag + 1
+        self.n_temp_layers: int = int(cfg.n_temp_layers)
+        self.temp_window: int = int(cfg.temp_window)
+        self.use_cascaded_ms: bool = policy.ms_ema is not None
+
+        dev = self.device
+        B, C, Ms, N = self.batch_size, self.n_cv, self.m_slots, self.n_nodes
+        n_fwd, k_p, k_pipe = int(ep.n_fwd_taps), int(ep.k_p), int(ep.k_pipe)
+        n_rev, k_rev = int(ep.n_rev_lags), int(ep.k_rev)
+
+        self.gru_h: torch.Tensor = torch.zeros(B, N, self.d_ch, device=dev, dtype=torch.float32)
+        self.prev_h: torch.Tensor = torch.zeros(B, N, self.d_ch, device=dev, dtype=torch.float32)
+        self.has_prev: torch.Tensor = torch.zeros(B, device=dev, dtype=torch.bool)
+        self.step_meta: torch.Tensor = torch.zeros(6, device=dev, dtype=torch.long)
+
+        # BiCausalEdgePipeState fixed-address GPU buffers (all FP32)
+        self.fwd_num_f: torch.Tensor = torch.zeros(B, C, Ms, n_fwd, k_p, device=dev, dtype=torch.float32)
+        self.fwd_sq_f: torch.Tensor = torch.zeros(B, C, n_fwd, device=dev, dtype=torch.float32)
+        self.fwd_sk_f: torch.Tensor = torch.zeros(B, Ms, n_fwd, device=dev, dtype=torch.float32)
+        self.fwd_w_f: torch.Tensor = torch.zeros(B, Ms, n_fwd, device=dev, dtype=torch.float32)
+        self.fwd_num_s: torch.Tensor = torch.zeros(B, C, Ms, n_fwd, k_p, device=dev, dtype=torch.float32)
+        self.fwd_sq_s: torch.Tensor = torch.zeros(B, C, Ms, n_fwd, device=dev, dtype=torch.float32)
+        self.fwd_sk_s: torch.Tensor = torch.zeros(B, Ms, n_fwd, device=dev, dtype=torch.float32)
+        self.fwd_w_s: torch.Tensor = torch.zeros(B, Ms, n_fwd, device=dev, dtype=torch.float32)
+        self.rev_num_f: torch.Tensor = torch.zeros(B, C, Ms, n_rev, k_rev, device=dev, dtype=torch.float32)
+        self.rev_sq_f: torch.Tensor = torch.zeros(B, Ms, n_rev, device=dev, dtype=torch.float32)
+        self.rev_sk_f: torch.Tensor = torch.zeros(B, C, n_rev, device=dev, dtype=torch.float32)
+        self.rev_w_f: torch.Tensor = torch.zeros(B, Ms, n_rev, device=dev, dtype=torch.float32)
+        self.rev_num_s: torch.Tensor = torch.zeros(B, C, Ms, n_rev, k_rev, device=dev, dtype=torch.float32)
+        self.rev_sq_s: torch.Tensor = torch.zeros(B, Ms, n_rev, device=dev, dtype=torch.float32)
+        self.rev_sk_s: torch.Tensor = torch.zeros(B, C, Ms, n_rev, device=dev, dtype=torch.float32)
+        self.rev_w_s: torch.Tensor = torch.zeros(B, Ms, n_rev, device=dev, dtype=torch.float32)
+        self.k_mv_ring: torch.Tensor = torch.zeros(B, Ms, self.w_fwd, k_p, device=dev, dtype=torch.float32)
+        self.pipe_ring: torch.Tensor = torch.zeros(B, Ms, self.w_fwd, k_pipe, device=dev, dtype=torch.float32)
+        self.exc_ring: torch.Tensor = torch.zeros(B, Ms, self.w_fwd, 2, device=dev, dtype=torch.float32)
+        self.k_cv_ring: torch.Tensor = torch.zeros(B, C, self.w_rev, k_rev, device=dev, dtype=torch.float32)
+
+        self._edge_buf_names: tuple[str, ...] = (
+            "fwd_num_f", "fwd_sq_f", "fwd_sk_f", "fwd_w_f",
+            "fwd_num_s", "fwd_sq_s", "fwd_sk_s", "fwd_w_s",
+            "rev_num_f", "rev_sq_f", "rev_sk_f", "rev_w_f",
+            "rev_num_s", "rev_sq_s", "rev_sk_s", "rev_w_s",
+            "k_mv_ring", "pipe_ring", "exc_ring", "k_cv_ring",
+        )
+
+        if self.n_temp_layers > 0:
+            self.t_k_lm: Optional[torch.Tensor] = torch.zeros(
+                self.n_temp_layers, B, N, cfg.n_kv_heads, self.temp_window, cfg.head_dim,
+                device=dev, dtype=self.kv_dtype,
+            )
+            self.t_v_lm: Optional[torch.Tensor] = torch.zeros(
+                self.n_temp_layers, B, N, cfg.n_kv_heads, self.temp_window, cfg.head_dim,
+                device=dev, dtype=self.kv_dtype,
+            )
+            self.t_filled: Optional[torch.Tensor] = torch.zeros(B, device=dev, dtype=torch.long)
+        else:
+            self.t_k_lm = None
+            self.t_v_lm = None
+            self.t_filled = None
+
+        if self.use_cascaded_ms:
+            assert policy.ms_ema is not None
+            d_ms = int(policy.ms_ema.d_ms)
+            self.ms_e1: Optional[torch.Tensor] = torch.zeros(B, N, d_ms, device=dev, dtype=torch.float32)
+            self.ms_e2: Optional[torch.Tensor] = torch.zeros(B, N, d_ms, device=dev, dtype=torch.float32)
+        else:
+            self.ms_e1 = None
+            self.ms_e2 = None
+
+        self._ptr: int = 0
+        self._filled: int = 0
+        self._rev_ptr: int = 0
+        self._rev_filled: int = 0
+        self._t_ptr: int = 0
+        self._step_count: int = 0
+        self._t_min_filled: int = 0
+        self._t_max_filled: int = 0
+        self._t_all_full: bool = False
+
+    def edge_bufs(self) -> tuple[torch.Tensor, ...]:
+        return tuple(getattr(self, nm) for nm in self._edge_buf_names)
+
+    def reset(self) -> None:
+        """Zero all static recurrent buffers and cursors in-place (preserves every `data_ptr()`)."""
+        self.gru_h.zero_()
+        self.prev_h.zero_()
+        self.has_prev.zero_()
+        self.step_meta.zero_()
+        for nm in self._edge_buf_names:
+            getattr(self, nm).zero_()
+        if self.t_k_lm is not None:
+            assert self.t_v_lm is not None and self.t_filled is not None
+            self.t_k_lm.zero_()
+            self.t_v_lm.zero_()
+            self.t_filled.zero_()
+        if self.ms_e1 is not None:
+            assert self.ms_e2 is not None
+            self.ms_e1.zero_()
+            self.ms_e2.zero_()
+        self._ptr = 0
+        self._filled = 0
+        self._rev_ptr = 0
+        self._rev_filled = 0
+        self._t_ptr = 0
+        self._step_count = 0
+        self._t_min_filled = 0
+        self._t_max_filled = 0
+        self._t_all_full = False
+
+    def reset_rows(self, mask: torch.Tensor) -> None:
+        """Zero batch rows where `mask` is True in-place (exact parity with `M7DeepState.reset_rows`, zero sync)."""
+        rm = (mask.to(device=self.device) > 0.5) if mask.dtype != torch.bool else mask.to(device=self.device)
+        rm = rm.reshape(self.batch_size)
+        self.gru_h.masked_fill_(rm[:, None, None], 0.0)
+        self.prev_h.masked_fill_(rm[:, None, None], 0.0)
+        self.has_prev.masked_fill_(rm, False)
+        for nm in self._edge_buf_names:
+            t = getattr(self, nm)
+            t.masked_fill_(rm.reshape(-1, *([1] * (t.ndim - 1))), 0.0)
+        if self.t_k_lm is not None:
+            assert self.t_v_lm is not None and self.t_filled is not None
+            self.t_k_lm.masked_fill_(rm[None, :, None, None, None, None], 0.0)
+            self.t_v_lm.masked_fill_(rm[None, :, None, None, None, None], 0.0)
+            self.t_filled.masked_fill_(rm, 0)
+        if self.ms_e1 is not None:
+            assert self.ms_e2 is not None
+            self.ms_e1.masked_fill_(rm[:, None, None], 0.0)
+            self.ms_e2.masked_fill_(rm[:, None, None], 0.0)
+        self._t_all_full = False
+        self._t_min_filled = 0
+
+    def advance_shadow_counters(self) -> None:
+        """Advance host shadow counters by 1 tick in exact lockstep with GPU `step_meta`."""
+        self._ptr = (self._ptr + 1) % self.w_fwd
+        self._filled = min(self._filled + 1, self.max_lag)
+        self._rev_ptr = (self._rev_ptr + 1) % self.w_rev
+        self._rev_filled = min(self._rev_filled + 1, self.max_rev_lag)
+        self._step_count += 1
+        if self.n_temp_layers > 0:
+            self._t_ptr = (self._t_ptr + 1) % self.temp_window
+            self._t_min_filled = min(
+                self.temp_window if self._t_all_full else (self._t_min_filled + 1),
+                self.temp_window,
+            )
+            self._t_max_filled = min(self._t_max_filled + 1, self.temp_window)
+            self._t_all_full = self._t_all_full or (self._t_min_filled >= self.temp_window)
+
+    def load_state(self, state: M7DeepState) -> None:
+        """Copy an external `M7DeepState` into fixed-address static buffers (preserves every `data_ptr()`)."""
+        if tuple(state.gru_h.shape) != tuple(self.gru_h.shape):
+            raise ValueError(
+                f"Incompatible M7DeepState gru_h shape {tuple(state.gru_h.shape)}; expected {tuple(self.gru_h.shape)}"
+            )
+        if tuple(state.edge_state.fwd_num_f.shape) != tuple(self.fwd_num_f.shape):
+            raise ValueError(
+                f"Incompatible M7DeepState fwd_num_f shape {tuple(state.edge_state.fwd_num_f.shape)}; "
+                f"expected {tuple(self.fwd_num_f.shape)}"
+            )
+        self.gru_h.copy_(state.gru_h.to(device=self.device, dtype=torch.float32))
+        self.prev_h.copy_(state.prev_h.to(device=self.device, dtype=torch.float32))
+        self.has_prev.copy_(state.has_prev.to(device=self.device, dtype=torch.bool))
+        es = state.edge_state
+        for nm in self._edge_buf_names:
+            getattr(self, nm).copy_(getattr(es, nm).to(device=self.device, dtype=torch.float32))
+
+        if self.t_k_lm is not None:
+            assert self.t_v_lm is not None and self.t_filled is not None
+            if state.t_k_ring is None or state.t_v_ring is None or state.t_filled is None:
+                self.t_k_lm.zero_()
+                self.t_v_lm.zero_()
+                self.t_filled.zero_()
+            else:
+                self.t_k_lm.copy_(state.t_k_ring.transpose(0, 1).to(device=self.device, dtype=self.kv_dtype))
+                self.t_v_lm.copy_(state.t_v_ring.transpose(0, 1).to(device=self.device, dtype=self.kv_dtype))
+                self.t_filled.copy_(state.t_filled.to(device=self.device, dtype=torch.long))
+
+        if self.ms_e1 is not None:
+            assert self.ms_e2 is not None
+            if state.ms_state is not None:
+                self.ms_e1.copy_(state.ms_state.e1.to(device=self.device, dtype=torch.float32))
+                self.ms_e2.copy_(state.ms_state.e2.to(device=self.device, dtype=torch.float32))
+            else:
+                self.ms_e1.zero_()
+                self.ms_e2.zero_()
+
+        self._ptr = int(es.ptr)
+        self._filled = int(es.filled)
+        self._rev_ptr = int(es.rev_ptr)
+        self._rev_filled = int(es.rev_filled)
+        self._t_ptr = int(state.t_ptr) if self.n_temp_layers > 0 else 0
+        self._step_count = int(state.step_count)
+        self._t_min_filled = int(state.t_min_filled) if self.n_temp_layers > 0 else 0
+        self._t_max_filled = int(state.t_max_filled) if self.n_temp_layers > 0 else 0
+        self._t_all_full = bool(state.t_all_full) if self.n_temp_layers > 0 else False
+
+        meta_cpu = torch.tensor(
+            [self._ptr, self._filled, self._rev_ptr, self._rev_filled, self._t_ptr, self._step_count],
+            dtype=torch.long,
+        )
+        self.step_meta.copy_(meta_cpu, non_blocking=(self.device.type == "cuda"))
+
+    def export_state(self, *, clone: bool = True) -> M7DeepState:
+        """Build a standard `M7DeepState` from static buffers + host shadow cursors (ZERO `.item()` syncs)."""
+        fn = (lambda t: t.detach().clone()) if clone else (lambda t: t.detach())
+        if self.t_k_lm is not None:
+            assert self.t_v_lm is not None and self.t_filled is not None
+            t_k_out: Optional[torch.Tensor] = fn(self.t_k_lm).transpose(0, 1)
+            t_v_out: Optional[torch.Tensor] = fn(self.t_v_lm).transpose(0, 1)
+            t_f_out: Optional[torch.Tensor] = fn(self.t_filled)
+        else:
+            t_k_out = t_v_out = t_f_out = None
+        ms_out: Optional[CascadedMSState] = (
+            CascadedMSState(e1=fn(self.ms_e1), e2=fn(self.ms_e2))
+            if (self.ms_e1 is not None and self.ms_e2 is not None)
+            else None
+        )
+        edge_out = BiCausalEdgePipeState(
+            fwd_num_f=fn(self.fwd_num_f),
+            fwd_sq_f=fn(self.fwd_sq_f),
+            fwd_sk_f=fn(self.fwd_sk_f),
+            fwd_w_f=fn(self.fwd_w_f),
+            fwd_num_s=fn(self.fwd_num_s),
+            fwd_sq_s=fn(self.fwd_sq_s),
+            fwd_sk_s=fn(self.fwd_sk_s),
+            fwd_w_s=fn(self.fwd_w_s),
+            rev_num_f=fn(self.rev_num_f),
+            rev_sq_f=fn(self.rev_sq_f),
+            rev_sk_f=fn(self.rev_sk_f),
+            rev_w_f=fn(self.rev_w_f),
+            rev_num_s=fn(self.rev_num_s),
+            rev_sq_s=fn(self.rev_sq_s),
+            rev_sk_s=fn(self.rev_sk_s),
+            rev_w_s=fn(self.rev_w_s),
+            k_mv_ring=fn(self.k_mv_ring),
+            pipe_ring=fn(self.pipe_ring),
+            exc_ring=fn(self.exc_ring),
+            k_cv_ring=fn(self.k_cv_ring),
+            ptr=self._ptr,
+            filled=self._filled,
+            rev_ptr=self._rev_ptr,
+            rev_filled=self._rev_filled,
+        )
+        return M7DeepState(
+            gru_h=fn(self.gru_h),
+            prev_h=fn(self.prev_h),
+            ms_state=ms_out,
+            edge_state=edge_out,
+            has_prev=fn(self.has_prev),
+            step_count=self._step_count,
+            t_k_ring=t_k_out,
+            t_v_ring=t_v_out,
+            t_filled=t_f_out,
+            t_ptr=self._t_ptr,
+            t_all_full=self._t_all_full,
+            t_min_filled=self._t_min_filled,
+            t_max_filled=self._t_max_filled,
+        )
+
+    def buffer_ptrs(self) -> dict[str, int]:
+        ptrs: dict[str, int] = {
+            "gru_h": self.gru_h.data_ptr(),
+            "prev_h": self.prev_h.data_ptr(),
+            "has_prev": self.has_prev.data_ptr(),
+            "step_meta": self.step_meta.data_ptr(),
+        }
+        for nm in self._edge_buf_names:
+            ptrs[nm] = getattr(self, nm).data_ptr()
+        if self.t_k_lm is not None and self.t_v_lm is not None and self.t_filled is not None:
+            ptrs["t_k_lm"] = self.t_k_lm.data_ptr()
+            ptrs["t_v_lm"] = self.t_v_lm.data_ptr()
+            ptrs["t_filled"] = self.t_filled.data_ptr()
+        if self.ms_e1 is not None and self.ms_e2 is not None:
+            ptrs["ms_e1"] = self.ms_e1.data_ptr()
+            ptrs["ms_e2"] = self.ms_e2.data_ptr()
+        return ptrs
+
+
+class _M7DeepStepBucket:
+    """Static buffers + captured CUDA Graph or compiled step callable for one `M7DeepStepBucketKey`."""
+
+    def __init__(
+        self,
+        policy: M7DeepPolicy,
+        key: M7DeepStepBucketKey,
+        device: torch.device,
+        *,
+        requested_backend: StepperBackend,
+        warmup_steps: int = 3,
+        fullgraph: bool = False,
+        graph_pool: Optional[Any] = None,
+        cuda_api: Optional[Any] = None,
+    ) -> None:
+        self.policy = policy
+        self.key = key
+        self.device = torch.device(device)
+        self.is_box_v2: bool = policy.cfg.action_space == "box_v2"
+        self.ac_enabled: bool = key.autocast_dtype is not None
+        self.ac_dtype: torch.dtype = key.autocast_dtype if key.autocast_dtype is not None else key.dtype
+        kv_dt = self.ac_dtype if self.ac_enabled else key.dtype
+
+        B, C, M = key.batch_size, key.n_cv, key.n_mv
+        in_dt = key.dtype
+        dev = self.device
+
+        self.bridge = TensorCursorRingBridgeM7Deep(
+            policy, B, C, M, compact_ms=key.compact_ms, device=dev, kv_dtype=kv_dt
+        )
+
+        self.in_cv_feat: torch.Tensor = torch.zeros(B, C, policy.cfg.cf_dim, device=dev, dtype=in_dt)
+        self.in_mv_feat: torch.Tensor = torch.zeros(B, M, policy.cfg.mf_dim, device=dev, dtype=in_dt)
+        self.in_pair_prior: torch.Tensor = torch.zeros(B, C, M, 3, device=dev, dtype=in_dt)
+        self.in_cv_mask: torch.Tensor = torch.ones(B, C, device=dev, dtype=in_dt)
+        self.in_mv_mask: torch.Tensor = torch.ones(B, M, device=dev, dtype=in_dt)
+        self.in_s_sign: torch.Tensor = torch.ones(B, M, device=dev, dtype=in_dt)
+        self.in_dual_mv: torch.Tensor = torch.zeros(B, M, device=dev, dtype=torch.bool)
+
+        self.out_mu_phys: torch.Tensor = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.out_log_std_phys: torch.Tensor = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.out_a_can: torch.Tensor = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.out_a_pub: torch.Tensor = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.out_delta_box_can: Optional[torch.Tensor] = (
+            torch.zeros(B, M, device=dev, dtype=torch.float32) if self.is_box_v2 else None
+        )
+        self.out_delta_box_pub: Optional[torch.Tensor] = (
+            torch.zeros(B, M, device=dev, dtype=torch.float32) if self.is_box_v2 else None
+        )
+
+        self.param_ptrs: tuple[int, ...] = tuple(p.data_ptr() for p in policy.parameters())
+        self.last_state_view: Optional[M7DeepState] = None
+        self.last_state_step: int = -1
+
+        self.effective_backend: str = "eager"
+        self.cuda_graph: Optional[Any] = None
+        self.fallback_reason: Optional[str] = None
+        self._mark_cudagraph_step: bool = False
+        self._raw_step_fn = self._build_step_fn()
+        self._exec_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None] = self._raw_step_fn
+
+        self._initialize_backend(
+            requested_backend=requested_backend,
+            warmup_steps=warmup_steps,
+            fullgraph=fullgraph,
+            graph_pool=graph_pool,
+            cuda_api=cuda_api,
+        )
+
+    def _build_step_fn(self) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]:
+        policy = self.policy
+        bridge = self.bridge
+        B = bridge.batch_size
+        N = bridge.n_nodes
+        d_ch = bridge.d_ch
+        w_fwd = bridge.w_fwd
+        max_lag = bridge.max_lag
+        w_rev = bridge.w_rev
+        max_rev_lag = bridge.max_rev_lag
+        n_temp = bridge.n_temp_layers
+        w_temp = bridge.temp_window
+        use_compact = self.key.compact_ms
+        use_ms = bridge.use_cascaded_ms
+        is_box_v2 = self.is_box_v2
+        dev_type = self.device.type
+        ac_enabled = self.ac_enabled
+        ac_dtype = self.ac_dtype
+        in_dt = self.key.dtype
+
+        cv_feat = self.in_cv_feat
+        mv_feat = self.in_mv_feat
+        pair_prior = self.in_pair_prior
+        cv_mask = self.in_cv_mask
+        mv_mask = self.in_mv_mask
+        s_sign = self.in_s_sign
+        dual_mv = self.in_dual_mv
+
+        gru_h = bridge.gru_h
+        prev_h = bridge.prev_h
+        has_prev = bridge.has_prev
+        step_meta = bridge.step_meta
+        edge_bufs = bridge.edge_bufs()
+        t_k_lm = bridge.t_k_lm
+        t_v_lm = bridge.t_v_lm
+        t_filled = bridge.t_filled
+        ms_e1 = bridge.ms_e1
+        ms_e2 = bridge.ms_e2
+
+        out_mu = self.out_mu_phys
+        out_ls = self.out_log_std_phys
+        out_ac = self.out_a_can
+        out_ap = self.out_a_pub
+        out_dbc = self.out_delta_box_can
+        out_dbp = self.out_delta_box_pub
+
+        def _step_core(
+            w_ih: torch.Tensor,
+            w_hh: torch.Tensor,
+            b_ih: torch.Tensor,
+            b_hh: torch.Tensor,
+        ) -> None:
+            with torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled):
+                if use_compact:
+                    mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru = policy._step_pre_gru_compact_core(
+                        cv_feat, mv_feat, pair_prior, cv_mask, mv_mask
+                    )
+                else:
+                    mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru = policy._step_pre_gru_core(
+                        cv_feat, mv_feat, pair_prior, cv_mask, mv_mask, s_sign, dual_mv
+                    )
+
+                h0 = gru_h.reshape(B * N, d_ch)
+                with torch.amp.autocast(device_type=dev_type, enabled=False):
+                    h_new = _gru_step_cell_exact(x_gru[:, 0], h0, w_ih, w_hh, b_ih, b_hh)
+                g_out = h_new.unsqueeze(1)
+
+                if n_temp > 0:
+                    assert t_filled is not None
+                    t_filled.add_(1).clamp_max_(w_temp)
+
+                mu_p, ls_p, a_can, a_pub, h, ms1_n, ms2_n = policy._step_post_gru_inplace_impl(
+                    g_out, x0, on, mv_slot, prior_slot, mm_slot, w_slot,
+                    cv_mask, mv_mask, s_sign, dual_mv,
+                    prev_h, has_prev, ms_e1, ms_e2, edge_bufs, step_meta, in_dt,
+                    t_k_lm, t_v_lm, t_filled,
+                    compact_ms=use_compact,
+                )
+
+                gru_h.copy_(h_new.reshape(B, N, d_ch))
+                prev_h.copy_(h.float())
+                has_prev.fill_(True)
+                if use_ms:
+                    assert ms_e1 is not None and ms_e2 is not None and ms1_n is not None and ms2_n is not None
+                    ms_e1.copy_(ms1_n)
+                    ms_e2.copy_(ms2_n)
+
+                next_ptr = torch.remainder(step_meta[0] + 1, w_fwd)
+                next_filled = (step_meta[1] + 1).clamp_max(max_lag)
+                next_rev_ptr = torch.remainder(step_meta[2] + 1, w_rev)
+                next_rev_filled = (step_meta[3] + 1).clamp_max(max_rev_lag)
+                next_t_ptr = torch.remainder(step_meta[4] + 1, w_temp) if n_temp > 0 else step_meta[4]
+                next_step_count = step_meta[5] + 1
+                step_meta.copy_(
+                    torch.stack((next_ptr, next_filled, next_rev_ptr, next_rev_filled, next_t_ptr, next_step_count))
+                )
+
+                out_mu.copy_(mu_p)
+                out_ls.copy_(ls_p)
+                out_ac.copy_(a_can)
+                out_ap.copy_(a_pub)
+                if is_box_v2:
+                    assert out_dbc is not None and out_dbp is not None
+                    db_can = policy._apply_box_v2(a_can)
+                    out_dbc.copy_(db_can)
+                    out_dbp.copy_(db_can * s_sign.float())
+
+        return _step_core
+
+    def _gru_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        g = self.policy.gru
+        return g.weight_ih_l0, g.weight_hh_l0, g.bias_ih_l0, g.bias_hh_l0
+
+    def _initialize_backend(
+        self,
+        *,
+        requested_backend: StepperBackend,
+        warmup_steps: int,
+        fullgraph: bool,
+        graph_pool: Optional[Any],
+        cuda_api: Optional[Any],
+    ) -> None:
+        is_cuda = (self.device.type == "cuda" and torch.cuda.is_available()) or (cuda_api is not None)
+        target = requested_backend
+        if target == "auto":
+            target = "cudagraph" if is_cuda else "eager"
+
+        if target == "cudagraph":
+            if is_cuda:
+                try:
+                    w_ih, w_hh, b_ih, b_hh = self._gru_weights()
+                    self.cuda_graph = capture_cuda_graph_step(
+                        lambda: self._raw_step_fn(w_ih, w_hh, b_ih, b_hh),
+                        self.bridge,  # type: ignore[arg-type]
+                        self.device,
+                        warmup_steps=warmup_steps,
+                        pool=graph_pool,
+                        cuda_api=cuda_api,
+                    )
+                    self.effective_backend = "cudagraph"
+                    return
+                except Exception as exc:
+                    self.fallback_reason = f"cudagraph capture failed ({type(exc).__name__}: {exc})"
+                    self.bridge.reset()
+                    target = "reduce-overhead"
+            else:
+                self.fallback_reason = f"device={self.device.type} does not support CUDA Graphs"
+                target = "eager"
+
+        if target in ("reduce-overhead", "inductor"):
+            if self.device.type == "mps":
+                self.fallback_reason = "MPS falls back cleanly to eager static-buffer execution"
+                self.effective_backend = "eager"
+                return
+            if hasattr(torch, "compile"):
+                try:
+                    _configure_m6_dynamo()
+                    compile_mode = "reduce-overhead" if target == "reduce-overhead" else "default"
+                    if self.device.type == "cuda":
+                        if not _has_inductor_triton():
+                            self.fallback_reason = "Inductor CUDA requires Triton (unavailable on this host); falling back to eager"
+                            self.effective_backend = "eager"
+                            return
+                        self._exec_fn = torch.compile(
+                            self._raw_step_fn,
+                            mode=compile_mode,
+                            dynamic=False,
+                            fullgraph=bool(fullgraph),
+                            backend="inductor",
+                        )
+                        self._mark_cudagraph_step = compile_mode == "reduce-overhead"
+                        self.effective_backend = compile_mode
+                    else:
+                        self._exec_fn = torch.compile(
+                            self._raw_step_fn,
+                            dynamic=False,
+                            fullgraph=bool(fullgraph),
+                            backend="aot_eager",
+                        )
+                        self.effective_backend = "aot_eager"
+                    return
+                except Exception as exc:
+                    self.fallback_reason = f"torch.compile({target}) failed ({type(exc).__name__}: {exc})"
+            self.effective_backend = "eager"
+            return
+
+        if target == "aot_eager":
+            if self.device.type == "mps":
+                self.fallback_reason = "MPS falls back cleanly to eager static-buffer execution"
+                self.effective_backend = "eager"
+                return
+            if hasattr(torch, "compile"):
+                _configure_m6_dynamo()
+                self._exec_fn = torch.compile(
+                    self._raw_step_fn,
+                    dynamic=False,
+                    fullgraph=bool(fullgraph),
+                    backend="aot_eager",
+                )
+                self.effective_backend = "aot_eager"
+                return
+            self.effective_backend = "eager"
+            return
+
+        self.effective_backend = "eager"
+
+    def params_valid(self) -> bool:
+        cur = tuple(p.data_ptr() for p in self.policy.parameters())
+        return cur == self.param_ptrs
+
+    def run_step(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pair_prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        s_sign: torch.Tensor,
+        dual_mv: torch.Tensor,
+    ) -> None:
+        non_blocking = self.device.type == "cuda"
+        if cv_feat.data_ptr() != self.in_cv_feat.data_ptr():
+            self.in_cv_feat.copy_(cv_feat, non_blocking=non_blocking)
+        if mv_feat.data_ptr() != self.in_mv_feat.data_ptr():
+            self.in_mv_feat.copy_(mv_feat, non_blocking=non_blocking)
+        if pair_prior.data_ptr() != self.in_pair_prior.data_ptr():
+            self.in_pair_prior.copy_(pair_prior, non_blocking=non_blocking)
+        if cv_mask.data_ptr() != self.in_cv_mask.data_ptr():
+            self.in_cv_mask.copy_(cv_mask, non_blocking=non_blocking)
+        if mv_mask.data_ptr() != self.in_mv_mask.data_ptr():
+            self.in_mv_mask.copy_(mv_mask, non_blocking=non_blocking)
+        if s_sign.data_ptr() != self.in_s_sign.data_ptr():
+            self.in_s_sign.copy_(s_sign, non_blocking=non_blocking)
+        if dual_mv.data_ptr() != self.in_dual_mv.data_ptr():
+            self.in_dual_mv.copy_(dual_mv, non_blocking=non_blocking)
+
+        if self.cuda_graph is not None:
+            self.cuda_graph.replay()
+        else:
+            if self._mark_cudagraph_step and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            w_ih, w_hh, b_ih, b_hh = self._gru_weights()
+            self._exec_fn(w_ih, w_hh, b_ih, b_hh)
+
+        self.bridge.advance_shadow_counters()
+
+    def build_output_dict(self, *, clone_outputs: bool, return_state: bool) -> dict[str, Any]:
+        fn = (lambda t: t.clone()) if clone_outputs else (lambda t: t)
+        out: dict[str, Any] = {
+            "mu_phys": fn(self.out_mu_phys),
+            "log_std_phys": fn(self.out_log_std_phys),
+            "a_can": fn(self.out_a_can),
+            "a_pub": fn(self.out_a_pub),
+        }
+        if self.is_box_v2:
+            assert self.out_delta_box_can is not None and self.out_delta_box_pub is not None
+            out["delta_box_can"] = fn(self.out_delta_box_can)
+            out["delta_box_pub"] = fn(self.out_delta_box_pub)
+        if return_state:
+            st_view = self.bridge.export_state(clone=False)
+            self.last_state_view = st_view
+            self.last_state_step = self.bridge._step_count
+            out["state"] = st_view
+        return out
+
+    def buffer_ptrs(self) -> dict[str, int]:
+        ptrs = self.bridge.buffer_ptrs()
+        ptrs.update(
+            {
+                "in_cv_feat": self.in_cv_feat.data_ptr(),
+                "in_mv_feat": self.in_mv_feat.data_ptr(),
+                "in_pair_prior": self.in_pair_prior.data_ptr(),
+                "in_cv_mask": self.in_cv_mask.data_ptr(),
+                "in_mv_mask": self.in_mv_mask.data_ptr(),
+                "in_s_sign": self.in_s_sign.data_ptr(),
+                "in_dual_mv": self.in_dual_mv.data_ptr(),
+                "out_mu_phys": self.out_mu_phys.data_ptr(),
+                "out_log_std_phys": self.out_log_std_phys.data_ptr(),
+                "out_a_can": self.out_a_can.data_ptr(),
+                "out_a_pub": self.out_a_pub.data_ptr(),
+            }
+        )
+        if self.out_delta_box_can is not None and self.out_delta_box_pub is not None:
+            ptrs["out_delta_box_can"] = self.out_delta_box_can.data_ptr()
+            ptrs["out_delta_box_pub"] = self.out_delta_box_pub.data_ptr()
+        return ptrs
+
+
+class CompiledM7DeepStepCache:
+    """Bounded LRU cache of static-bucketed `M7DeepPolicy` step executors."""
+
+    def __init__(
+        self,
+        policy: M7DeepPolicy,
+        *,
+        max_size: int = 4,
+        backend: StepperBackend = "auto",
+        warmup_steps: int = 3,
+        fullgraph: bool = False,
+        share_graph_pool: bool = True,
+        graph_pool: Optional[Any] = None,
+        cuda_api: Optional[Any] = None,
+    ) -> None:
+        if int(max_size) < 1:
+            raise ValueError(f"max_size must be >= 1, got {max_size}")
+        self.policy = policy
+        self.max_size: int = int(max_size)
+        self.backend: StepperBackend = backend
+        self.warmup_steps: int = max(1, int(warmup_steps))
+        self.fullgraph: bool = bool(fullgraph)
+        self.share_graph_pool: bool = bool(share_graph_pool)
+        self._cuda_api = cuda_api
+        self._graph_pool: Optional[Any] = graph_pool
+        self._cache: OrderedDict[M7DeepStepBucketKey, _M7DeepStepBucket] = OrderedDict()
+
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
+        self.captures: int = 0
+        self.fallbacks: int = 0
+
+    def _resolve_graph_pool(self, device: torch.device) -> Optional[Any]:
+        if not self.share_graph_pool:
+            return None
+        api = torch.cuda if self._cuda_api is None else self._cuda_api
+        if self._graph_pool is None and hasattr(api, "graph_pool_handle"):
+            if self._cuda_api is not None or (device.type == "cuda" and torch.cuda.is_available()):
+                self._graph_pool = api.graph_pool_handle()
+        return self._graph_pool
+
+    def get_or_create(self, key: M7DeepStepBucketKey, device: torch.device) -> _M7DeepStepBucket:
+        entry = self._cache.get(key)
+        if entry is not None and entry.device == device:
+            self.hits += 1
+            self._cache.move_to_end(key)
+            return entry
+
+        if entry is not None:
+            del self._cache[key]
+
+        self.misses += 1
+        while len(self._cache) >= self.max_size:
+            self._cache.popitem(last=False)
+            self.evictions += 1
+
+        entry = _M7DeepStepBucket(
+            self.policy,
+            key,
+            device,
+            requested_backend=self.backend,
+            warmup_steps=self.warmup_steps,
+            fullgraph=self.fullgraph,
+            graph_pool=self._resolve_graph_pool(device),
+            cuda_api=self._cuda_api,
+        )
+        if entry.effective_backend == "cudagraph":
+            self.captures += 1
+        if entry.fallback_reason is not None:
+            self.fallbacks += 1
+        self._cache[key] = entry
+        return entry
+
+    def get(self, key: M7DeepStepBucketKey) -> Optional[_M7DeepStepBucket]:
+        return self._cache.get(key)
+
+    def invalidate(self, key: Optional[M7DeepStepBucketKey] = None) -> None:
+        if key is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(key, None)
+
+    def validate_params_or_invalidate(self, key: Optional[M7DeepStepBucketKey] = None) -> bool:
+        if key is not None:
+            entry = self._cache.get(key)
+            if entry is not None and not entry.params_valid():
+                del self._cache[key]
+                return False
+            return True
+        stale = [k for k, v in self._cache.items() if not v.params_valid()]
+        for k in stale:
+            del self._cache[k]
+        return len(stale) == 0
+
+    def stats(self) -> StepCacheStats:
+        return StepCacheStats(
+            hits=self.hits,
+            misses=self.misses,
+            evictions=self.evictions,
+            captures=self.captures,
+            fallbacks=self.fallbacks,
+            size=len(self._cache),
+            max_size=self.max_size,
+            keys=tuple(self._cache.keys()),  # type: ignore[arg-type]
+            backends={k: v.effective_backend for k, v in self._cache.items()},  # type: ignore[misc]
+        )
+
+
+class CUDAGraphM7DeepStepper:
+    """Zero-sync CUDA-Graph / compiled rollout stepper for `M7DeepPolicy`.
+
+    Captures the entire single-tick `M7DeepPolicy.step()` (embed + exact FP32 `gru_cell` +
+    `CascadedMSVelocityEMA` + `BiCausalNormEdgePipe` + all `DeepCoupledGraphBlock`s with
+    interleaved 1D-RoPE temporal attention + `MidEdgeRefiner` + `TwoIterLatentReadout` +
+    in-place state & GPU tensor-cursor updates) into a single `torch.cuda.CUDAGraph` with
+    exact `< 1e-5` FP32 / `< 1e-2` BF16 parity and zero `.item()` syncs.
+    """
+
+    def __init__(
+        self,
+        policy: M7DeepPolicy,
+        *,
+        max_cache_size: int = 4,
+        backend: StepperBackend = "auto",
+        warmup_steps: int = 3,
+        fullgraph: bool = False,
+        autocast_dtype: Optional[torch.dtype] = None,
+        share_graph_pool: bool = True,
+        graph_pool: Optional[Any] = None,
+        cuda_api: Optional[Any] = None,
+    ) -> None:
+        if not isinstance(policy, M7DeepPolicy):
+            raise TypeError(f"CUDAGraphM7DeepStepper requires M7DeepPolicy, got {type(policy).__name__}")
+        self.policy = policy
+        self.autocast_dtype: Optional[torch.dtype] = autocast_dtype
+        self.cache = CompiledM7DeepStepCache(
+            policy,
+            max_size=max_cache_size,
+            backend=backend,
+            warmup_steps=warmup_steps,
+            fullgraph=fullgraph,
+            share_graph_pool=share_graph_pool,
+            graph_pool=graph_pool,
+            cuda_api=cuda_api,
+        )
+        self._active_key: Optional[M7DeepStepBucketKey] = None
+
+    @property
+    def active_bucket_key(self) -> Optional[M7DeepStepBucketKey]:
+        return self._active_key
+
+    def make_key(
+        self,
+        batch_size: int,
+        n_cv: int,
+        n_mv: int,
+        *,
+        compact_ms: bool,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> M7DeepStepBucketKey:
+        if self.autocast_dtype is not None:
+            ac_dt: Optional[torch.dtype] = self.autocast_dtype
+        else:
+            ac_en, cur_dt = _current_autocast_state(device)
+            ac_dt = cur_dt if ac_en else None
+        return M7DeepStepBucketKey(
+            batch_size=int(batch_size),
+            n_cv=int(n_cv),
+            n_mv=int(n_mv),
+            compact_ms=bool(compact_ms),
+            dtype=dtype,
+            use_temporal=bool(self.policy.cfg.use_temporal and self.policy.cfg.n_temp_layers > 0),
+            use_cascaded_ms=bool(self.policy.ms_ema is not None),
+            autocast_dtype=ac_dt,
+        )
+
+    def reset(self, bucket_key: Optional[M7DeepStepBucketKey] = None) -> None:
+        if bucket_key is not None:
+            if not self.cache.validate_params_or_invalidate(bucket_key):
+                return
+            entry = self.cache.get(bucket_key)
+            if entry is not None:
+                entry.bridge.reset()
+                entry.last_state_view = None
+                entry.last_state_step = -1
+            return
+        self.cache.validate_params_or_invalidate(None)
+        for entry in self.cache._cache.values():
+            entry.bridge.reset()
+            entry.last_state_view = None
+            entry.last_state_step = -1
+
+    def reset_rows(self, mask: torch.Tensor, bucket_key: Optional[M7DeepStepBucketKey] = None) -> None:
+        key = bucket_key if bucket_key is not None else self._active_key
+        if key is None:
+            return
+        entry = self.cache.get(key)
+        if entry is not None:
+            entry.bridge.reset_rows(mask)
+            entry.last_state_view = None
+            entry.last_state_step = -1
+
+    def load_state(self, state: M7DeepState, bucket_key: Optional[M7DeepStepBucketKey] = None) -> None:
+        key = bucket_key if bucket_key is not None else self._active_key
+        if key is None:
+            raise RuntimeError("No active bucket key; call step() or pass bucket_key explicitly.")
+        self.cache.validate_params_or_invalidate(key)
+        entry = self.cache.get(key)
+        if entry is None:
+            raise KeyError(f"Bucket key {key} is not currently cached.")
+        entry.bridge.load_state(state)
+        entry.last_state_view = None
+        entry.last_state_step = -1
+
+    def export_state(self, bucket_key: Optional[M7DeepStepBucketKey] = None, *, clone: bool = True) -> M7DeepState:
+        key = bucket_key if bucket_key is not None else self._active_key
+        if key is None:
+            raise RuntimeError("No active bucket key; call step() first or pass bucket_key explicitly.")
+        entry = self.cache.get(key)
+        if entry is None:
+            raise KeyError(f"Bucket key {key} is not currently cached.")
+        return entry.bridge.export_state(clone=clone)
+
+    def buffer_ptrs(self, bucket_key: Optional[M7DeepStepBucketKey] = None) -> dict[str, int]:
+        key = bucket_key if bucket_key is not None else self._active_key
+        if key is None:
+            return {}
+        entry = self.cache.get(key)
+        return entry.buffer_ptrs() if entry is not None else {}
+
+    def cache_info(self) -> StepCacheStats:
+        return self.cache.stats()
+
+    def invalidate_cache(self, bucket_key: Optional[M7DeepStepBucketKey] = None) -> None:
+        self.cache.invalidate(bucket_key)
+        if bucket_key is None or bucket_key == self._active_key:
+            self._active_key = None
+
+    @torch.no_grad()
+    def step(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pair_prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        s_sign: torch.Tensor,
+        dual_mv: torch.Tensor,
+        state: Any = _UNSET,
+        *,
+        compact_ms: bool = False,
+        reset_mask: Optional[torch.Tensor] = None,
+        return_state: bool = True,
+        clone_outputs: bool = True,
+    ) -> dict[str, Any]:
+        """Execute one zero-sync single-tick step matching `M7DeepPolicy.step(..., inplace_state=True)`."""
+        B, C, _ = cv_feat.shape
+        M = mv_feat.shape[1]
+        dev = cv_feat.device
+        dt = cv_feat.dtype
+
+        ext_state: Optional[M7DeepState] = None
+        is_single_slot = bool(getattr(self.policy.cfg, "single_slot_mv", False))
+        if is_single_slot:
+            eff_compact = True
+            if state is not _UNSET and state is not None:
+                if not isinstance(state, M7DeepState):
+                    raise TypeError(f"Expected M7DeepState or None, got {type(state).__name__}")
+                st_ms = state.ms_slots
+                if st_ms != M:
+                    raise ValueError(
+                        f"CUDAGraphM7DeepStepper(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+                ext_state = state
+        elif state is _UNSET or state is None:
+            eff_compact = bool(compact_ms)
+        else:
+            if not isinstance(state, M7DeepState):
+                raise TypeError(f"Expected M7DeepState or None, got {type(state).__name__}")
+            st_ms = state.ms_slots
+            if st_ms == 2 * M:
+                eff_compact = False
+                ext_state = state
+            elif st_ms == M:
+                if compact_ms:
+                    eff_compact = True
+                    ext_state = state
+                else:
+                    ext_state = self.policy._expand_compact_state_to_dual(state, C, M, s_sign)
+                    eff_compact = False
+            else:
+                raise ValueError(
+                    f"M7DeepState slot count {st_ms} incompatible with M={M} (expected {M} or {2 * M})"
+                )
+
+        key = self.make_key(B, C, M, compact_ms=eff_compact, dtype=dt, device=dev)
+        entry = self.cache.get_or_create(key, dev)
+        self._active_key = key
+
+        if state is None:
+            entry.bridge.reset()
+            entry.last_state_view = None
+            entry.last_state_step = -1
+        elif ext_state is not None:
+            if not (ext_state is entry.last_state_view and ext_state.step_count == entry.last_state_step):
+                entry.bridge.load_state(ext_state)
+                entry.last_state_view = None
+                entry.last_state_step = -1
+
+        if reset_mask is not None:
+            entry.bridge.reset_rows(reset_mask)
+            entry.last_state_view = None
+            entry.last_state_step = -1
+
+        entry.run_step(cv_feat, mv_feat, pair_prior, cv_mask, mv_mask, s_sign, dual_mv)
+        return entry.build_output_dict(clone_outputs=clone_outputs, return_state=return_state)
+
+    @torch.no_grad()
+    def step_into(
+        self,
+        frame_buffer: "PreallocatedRolloutFrameBuffer",
+        tick_idx: int,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pair_prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        s_sign: torch.Tensor,
+        dual_mv: torch.Tensor,
+        *,
+        compact_ms: bool = False,
+        reset_mask: Optional[torch.Tensor] = None,
+        record_inputs: bool = True,
+        output_keys: Optional[Sequence[str]] = None,
+    ) -> dict[str, torch.Tensor]:
         out = self.step(
             cv_feat, mv_feat, pair_prior, cv_mask, mv_mask, s_sign, dual_mv,
             compact_ms=compact_ms,
@@ -2688,15 +3758,19 @@ class FusedObsFeaturePacker:
 
 
 __all__ = [
+    "CompiledM7DeepStepCache",
     "CompiledStepCache",
     "CUDAGraphM6Stepper",
+    "CUDAGraphM7DeepStepper",
     "FusedObsFeaturePacker",
+    "M7DeepStepBucketKey",
     "PackerObsVersion",
     "PreallocatedRolloutFrameBuffer",
     "StepBucketKey",
     "StepCacheStats",
     "StepperBackend",
     "TensorCursorRingBridge",
+    "TensorCursorRingBridgeM7Deep",
     "ZeroSyncAIOM2Stepper",
     "capture_cuda_graph_step",
 ]

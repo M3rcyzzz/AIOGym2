@@ -1431,9 +1431,9 @@ class TestG4RooflineBucketingCUDAGraphCompileAndSafety:
         assert _resolve_microbatch_size(16, 48, 48, compact_ms=True, cfg=cfg) == 1
         assert _resolve_microbatch_size(16, 48, 48, compact_ms=False, cfg=cfg) == 1
 
-        # M7DeepPolicy cleanly falls back to eager stepper/bucketing while keeping PreallocatedRolloutFrameBuffer + Packer!
+        # M7DeepPolicy activates CUDAGraphM7DeepStepper + M7DeepState bucketing + compiled seq/step cleanly!
         m7_cfg = RLOOV2TrainConfig(
-            out_dir=str(tmp_path / "m7_fast_fallback"),
+            out_dir=str(tmp_path / "m7_fast_stepper"),
             steps=1,
             seed=6210,
             device="cpu",
@@ -1458,11 +1458,51 @@ class TestG4RooflineBucketingCUDAGraphCompileAndSafety:
             ticket_sampler=_deterministic_two_step_ticket_sampler,
         )
         assert tr_m7._use_fast_rollout is True
-        assert tr_m7._use_cuda_graph_stepper is False
-        assert tr_m7._use_shape_bucketing is False
-        assert tr_m7._rollout_stepper is None
+        assert tr_m7._use_cuda_graph_stepper is True
+        assert tr_m7._use_shape_bucketing is True
+        assert tr_m7._rollout_stepper is not None
+        assert tr_m7._pre_rollout_stepper is not None
         row = tr_m7.train_step(1)
         assert math.isfinite(row["ppo_loss"]) and math.isfinite(row["grad_norm"]) and row["grad_norm"] > 0.0
+        tr_m7.model.uncompile_modules()
+        tr_m7.anchor_model.uncompile_modules()
+
+        # Non-gapless M6Policy (bicausal edge_pipe_mode) still cleanly falls back to eager stepper/bucketing!
+        m6_bicausal = M6Policy(
+            M6Config(
+                d_ch=32, d_edge=16, n_layers=1, n_heads=2, d_ff=64,
+                max_lag=16, temp_window=16, obs_version="clean_v2", action_space="box_v2",
+                edge_pipe_mode="bicausal",
+            )
+        )
+        tr_bc = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / "m6_bicausal_fallback"),
+                steps=1,
+                seed=6210,
+                device="cpu",
+                bf16=False,
+                grad_ckpt=False,
+                batch_units=2,
+                group_size=2,
+                t_bptt=6,
+                t_tail=2,
+                max_explore_mvs=2,
+                ppo_epochs=1,
+                microbatch_units=1,
+                shape_bucketing=True,
+                cuda_graph_rollout=True,
+                compile_model=False,
+                eval_mode="none",
+                resume=None,
+            ),
+            model=m6_bicausal,
+            ticket_sampler=_deterministic_two_step_ticket_sampler,
+        )
+        assert tr_bc._use_fast_rollout is True
+        assert tr_bc._use_cuda_graph_stepper is False
+        assert tr_bc._use_shape_bucketing is False
+        assert tr_bc._rollout_stepper is None
 
     def test_target_kl_early_stop_dual_mv_frac_and_cli_flags(self, tmp_path: Path) -> None:
         """Verify PPO `target_kl` early-stop guard, `dual_mv_frac` telemetry, and OFF-parity CLI defaults."""

@@ -1031,6 +1031,7 @@ class DeepCoupledGraphBlock(nn.Module):
         inplace_state: bool = False,
         attn_mask: Optional[torch.Tensor] = None,
         mask_ready: bool = False,
+        step_meta: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         e_is_unit: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         B, C, Ms = int(x.shape[0]), int(e_cm.shape[1]), int(e_cm.shape[2])
@@ -1040,6 +1041,7 @@ class DeepCoupledGraphBlock(nn.Module):
             x, k_r, v_r = self.temp_attn.forward_step(
                 x, on, k_ring, v_ring, t_ptr, t_filled, t0,
                 all_full=all_full, inplace_state=inplace_state, attn_mask=attn_mask, mask_ready=mask_ready,
+                step_meta=step_meta,
             )
         e_u = e_cm if e_is_unit else _unit_rms_edge(e_cm, self.norm_edge.eps)
         can_comp = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
@@ -1193,14 +1195,17 @@ class M7DeepPolicy(M6Policy):
                     backend=str(backend),
                     allow_b1=eff_allow_b1,
                 )
-            if seq:
+            if seq or step:
                 self.edge_pipe.set_compile_hooks(
-                    seq=True,
+                    seq=bool(seq),
+                    step=bool(step),
                     seq_mode=s_mode,
+                    step_mode=st_mode,
                     dynamic=bool(dynamic),
                     backend=str(backend),
                     allow_b1=eff_allow_b1,
                 )
+            if seq:
                 if self.mid_edge_refiner is not None:
                     self._compiled_fns["mid_edge_refiner_seq"] = _compile_m6_callable(
                         self.mid_edge_refiner, mode=s_mode, dynamic=bool(dynamic), backend=str(backend)
@@ -1229,7 +1234,7 @@ class M7DeepPolicy(M6Policy):
     def uncompile_modules(self) -> "M7DeepPolicy":
         """Clear all compiled fast-path hooks (returns `self` to eager execution)."""
         self._compiled_fns.clear()
-        self.edge_pipe.set_compile_hooks(seq=False)
+        self.edge_pipe.set_compile_hooks(seq=False, step=False)
         for blk in self.blocks:
             blk.set_compile_hooks(seq=False, step=False)
         return self
@@ -1932,6 +1937,15 @@ class M7DeepPolicy(M6Policy):
 
         Ms = int(h_mv.shape[1])
         can_comp_mid = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
+        has_comp_temp = n_t > 0 and any(
+            (blk.temp_attn is not None) and bool(blk.temp_attn._compiled_fns)
+            for blk in self.blocks
+        )
+        if has_comp_temp:
+            m2 = torch.tensor([int(state.t_ptr), int(state.step_count)], device=dev, dtype=torch.long)
+            hoisted_temp_meta: Optional[tuple[torch.Tensor, torch.Tensor]] = (m2[0:1], m2[1:2])
+        else:
+            hoisted_temp_meta = None
         e_u = _unit_rms_edge(e_cm)
         for li, blk in enumerate(self.blocks):
             if li == mid_idx and self.mid_edge_refiner is not None:
@@ -1949,6 +1963,7 @@ class M7DeepPolicy(M6Policy):
                     x, e_u, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_c, inv_m, log_n,
                     t_k_buf[:, ti], t_v_buf[:, ti], state.t_ptr, t_f_n, state.step_count,
                     all_full=all_full_n, inplace_state=eff_inplace, attn_mask=step_attn_mask, mask_ready=True,
+                    step_meta=hoisted_temp_meta,
                     e_is_unit=True,
                 )
                 if not eff_inplace:
@@ -2151,6 +2166,157 @@ class M7DeepPolicy(M6Policy):
                 aux_d["sel_null_m2c"] = torch.stack(m2c_nulls, dim=0)
             out["aux"] = aux_d
         return out
+
+    def _step_pre_gru_core(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pair_prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        s_sign: torch.Tensor,
+        dual_mv: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C, _ = cv_feat.shape
+        N = C + 2 * mv_feat.shape[1]
+        mv_slot, prior_slot, mm_slot, w_slot = _expand_m6_dual_slots(
+            mv_feat, pair_prior, mv_mask, dual_mv, s_sign, compact_ms=False
+        )
+        x0, on = self._embed_nodes(cv_feat, mv_slot, cv_mask, mm_slot)
+        x_gru = self.gru_norm(x0).reshape(B * N, 1, self.cfg.d_ch).float()
+        return mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru
+
+    def _step_pre_gru_compact_core(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pair_prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C, _ = cv_feat.shape
+        N = C + mv_feat.shape[1]
+        mv_slot, prior_slot, mm_slot, w_slot = mv_feat, pair_prior, mv_mask, mv_mask
+        x0, on = self._embed_nodes(cv_feat, mv_slot, cv_mask, mm_slot)
+        x_gru = self.gru_norm(x0).reshape(B * N, 1, self.cfg.d_ch).float()
+        return mv_slot, prior_slot, mm_slot, w_slot, x0, on, x_gru
+
+    def _step_post_gru_inplace_impl(
+        self,
+        g_out: torch.Tensor,
+        x0: torch.Tensor,
+        on: torch.Tensor,
+        mv_slot: torch.Tensor,
+        prior_slot: torch.Tensor,
+        mm_slot: torch.Tensor,
+        w_slot: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        s_sign: torch.Tensor,
+        dual_mv: torch.Tensor,
+        prev_h: torch.Tensor,
+        has_prev: torch.Tensor,
+        ms_e1: Optional[torch.Tensor],
+        ms_e2: Optional[torch.Tensor],
+        edge_bufs: tuple[torch.Tensor, ...],
+        step_meta: torch.Tensor,
+        dt: torch.dtype,
+        t_k_lm: Optional[torch.Tensor] = None,
+        t_v_lm: Optional[torch.Tensor] = None,
+        t_f_n: Optional[torch.Tensor] = None,
+        *,
+        compact_ms: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Static-buffer tensor-cursor post-GRU step (zero Python cursors, 100% CUDA-Graph capture safe).
+
+        `step_meta` is a 6-element `int64` GPU tensor: `[ptr, filled, rev_ptr, rev_filled, t_ptr, step_count]`.
+        Calls raw uncompiled inner sub-kernels directly so CUDA Graph capture never conflicts with
+        `compile_modules(seq=True, step=True)` hooks attached to `self`.
+        """
+        B, C = int(cv_mask.shape[0]), int(cv_mask.shape[1])
+        N = int(x0.shape[1])
+        dev = x0.device
+
+        h_core = x0 + self.gru_out(g_out.to(dt).reshape(B, N, self.cfg.d_ch))
+        if self.ms_ema is not None:
+            assert ms_e1 is not None and ms_e2 is not None
+            ms_delta, ms_st_n = self.ms_ema.step(
+                x0, state=CascadedMSState(e1=ms_e1, e2=ms_e2), mask=on
+            )
+            h = (h_core + ms_delta) * on[..., None]
+            ms_e1_n: Optional[torch.Tensor] = ms_st_n.e1
+            ms_e2_n: Optional[torch.Tensor] = ms_st_n.e2
+        else:
+            h = h_core * on[..., None]
+            ms_e1_n = ms_e2_n = None
+
+        dh = (
+            torch.where(has_prev.to(dev, torch.bool)[:, None, None], h - prev_h.to(dev, dt), torch.zeros_like(h))
+            * on[..., None]
+        )
+        confirm_mask, excitation_u = self._extract_pipe_gates(mv_slot, mm_slot)
+
+        ptr_t = step_meta[0:1]
+        filled_t = step_meta[1]
+        rev_ptr_t = step_meta[2:3]
+        rev_filled_t = step_meta[3]
+        t_ptr_t = step_meta[4:5]
+        t0_t = step_meta[5:6]
+
+        e_cm, d_cv = self.edge_pipe._forward_step_core_inplace(
+            h[:, :C], dh[:, :C], h[:, C:], dh[:, C:],
+            mv_slot, prior_slot, cv_mask, mm_slot, w_slot,
+            confirm_mask, excitation_u,
+            *edge_bufs,
+            ptr_t, filled_t, rev_ptr_t, rev_filled_t,
+        )
+
+        x = torch.cat((h[:, :C] + d_cv, h[:, C:]), dim=1)
+        on_g, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(
+            cv_mask, mm_slot, w_slot, x.dtype, phys_log_n=self.cfg.phys_log_n
+        )
+        hp_slot = prior_slot[..., 2]
+
+        step_mask: Optional[torch.Tensor] = None
+        if self.cfg.n_temp_layers > 0:
+            assert t_f_n is not None
+            W = self.cfg.temp_window
+            ar_w = next(blk.temp_attn._ar_w for blk in self.blocks if blk.temp_attn is not None)
+            slot_age = torch.remainder(t_ptr_t[0] - ar_w, W)
+            valid = slot_age[None, :] < t_f_n[:, None]
+            step_mask = valid[:, None, None, None, :].expand(B, N, 1, 1, W).reshape(B * N, 1, 1, W)
+
+        mid_idx = self.cfg.mid_layer_idx
+        ti = 0
+        e_u = _unit_rms_edge(e_cm)
+        for li, blk in enumerate(self.blocks):
+            if li == mid_idx and self.mid_edge_refiner is not None:
+                e_cm = self.mid_edge_refiner(x[:, :C], x[:, C:], e_cm, cv_mask, mm_slot)
+                e_u = _unit_rms_edge(e_cm)
+            if blk.temp_attn is not None:
+                assert t_k_lm is not None and t_v_lm is not None
+                x = blk.temp_attn._forward_step_core_inplace(
+                    x, on_g, t_k_lm[ti], t_v_lm[ti], t_ptr_t, t0_t, step_mask
+                )
+                ti += 1
+            x = blk._spatial_and_ffn_step_base(
+                x, e_u, hp_slot, cv_mask, mm_slot, w_slot, on_g,
+                key_log_mask, inv_c, inv_m, log_n,
+            )
+
+        x = self.final_norm(x) * on_g[..., None]
+        h_cv_o = x[:, :C]
+        h_mv_o = x[:, C:]
+
+        if compact_ms:
+            mu_p, ls_p, a_can, a_pub = self._deep_readout_compact_core(
+                h_cv_o, h_mv_o, e_cm, hp_slot, cv_mask, mv_mask, s_sign
+            )
+        else:
+            mu_p, ls_p, a_can, a_pub = self._deep_readout_dual_core(
+                h_cv_o, h_mv_o, e_cm, hp_slot, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot
+            )
+        return mu_p, ls_p, a_can, a_pub, h, ms_e1_n, ms_e2_n
 
     def step(
         self,
