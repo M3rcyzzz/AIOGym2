@@ -1066,6 +1066,100 @@ def _resolve_state_dual_flag(
     return is_dual
 
 
+def _pad_bicausal_edge_state(
+    es: BiCausalEdgePipeState,
+    *,
+    C0: int,
+    M0: int,
+    Cb: int,
+    Mb: int,
+    is_dual: bool,
+    pb: int,
+    pc: int,
+) -> BiCausalEdgePipeState:
+    def _pad_cm(t: torch.Tensor) -> torch.Tensor:
+        return _pad_mv_slots_axis(_pad_dims(t, {1: pc}, fill_value=0.0), M0, Mb, axis=2, is_dual=is_dual, pad_b=pb)
+
+    def _pad_c(t: torch.Tensor) -> torch.Tensor:
+        return _pad_dims(t, {0: pb, 1: pc}, fill_value=0.0)
+
+    def _pad_m(t: torch.Tensor) -> torch.Tensor:
+        return _pad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, pad_b=pb)
+
+    return BiCausalEdgePipeState(
+        fwd_num_f=_pad_cm(es.fwd_num_f),
+        fwd_sq_f=_pad_c(es.fwd_sq_f),
+        fwd_sk_f=_pad_m(es.fwd_sk_f),
+        fwd_w_f=_pad_m(es.fwd_w_f),
+        fwd_num_s=_pad_cm(es.fwd_num_s),
+        fwd_sq_s=_pad_cm(es.fwd_sq_s),
+        fwd_sk_s=_pad_m(es.fwd_sk_s),
+        fwd_w_s=_pad_m(es.fwd_w_s),
+        rev_num_f=_pad_cm(es.rev_num_f),
+        rev_sq_f=_pad_m(es.rev_sq_f),
+        rev_sk_f=_pad_c(es.rev_sk_f),
+        rev_w_f=_pad_m(es.rev_w_f),
+        rev_num_s=_pad_cm(es.rev_num_s),
+        rev_sq_s=_pad_m(es.rev_sq_s),
+        rev_sk_s=_pad_cm(es.rev_sk_s),
+        rev_w_s=_pad_m(es.rev_w_s),
+        k_mv_ring=_pad_m(es.k_mv_ring),
+        pipe_ring=_pad_m(es.pipe_ring),
+        exc_ring=_pad_m(es.exc_ring),
+        k_cv_ring=_pad_c(es.k_cv_ring),
+        ptr=es.ptr,
+        filled=es.filled,
+        rev_ptr=es.rev_ptr,
+        rev_filled=es.rev_filled,
+    )
+
+
+def _unpad_bicausal_edge_state(
+    es: BiCausalEdgePipeState,
+    *,
+    B0: int,
+    C0: int,
+    M0: int,
+    Mb: int,
+    is_dual: bool,
+) -> BiCausalEdgePipeState:
+    def _unpad_cm(t: torch.Tensor) -> torch.Tensor:
+        return _unpad_mv_slots_axis(t[:, :C0], M0, Mb, axis=2, is_dual=is_dual, orig_b=B0).contiguous()
+
+    def _unpad_c(t: torch.Tensor) -> torch.Tensor:
+        return t[:B0, :C0].contiguous()
+
+    def _unpad_m(t: torch.Tensor) -> torch.Tensor:
+        return _unpad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous()
+
+    return BiCausalEdgePipeState(
+        fwd_num_f=_unpad_cm(es.fwd_num_f),
+        fwd_sq_f=_unpad_c(es.fwd_sq_f),
+        fwd_sk_f=_unpad_m(es.fwd_sk_f),
+        fwd_w_f=_unpad_m(es.fwd_w_f),
+        fwd_num_s=_unpad_cm(es.fwd_num_s),
+        fwd_sq_s=_unpad_cm(es.fwd_sq_s),
+        fwd_sk_s=_unpad_m(es.fwd_sk_s),
+        fwd_w_s=_unpad_m(es.fwd_w_s),
+        rev_num_f=_unpad_cm(es.rev_num_f),
+        rev_sq_f=_unpad_m(es.rev_sq_f),
+        rev_sk_f=_unpad_c(es.rev_sk_f),
+        rev_w_f=_unpad_m(es.rev_w_f),
+        rev_num_s=_unpad_cm(es.rev_num_s),
+        rev_sq_s=_unpad_m(es.rev_sq_s),
+        rev_sk_s=_unpad_cm(es.rev_sk_s),
+        rev_w_s=_unpad_m(es.rev_w_s),
+        k_mv_ring=_unpad_m(es.k_mv_ring),
+        pipe_ring=_unpad_m(es.pipe_ring),
+        exc_ring=_unpad_m(es.exc_ring),
+        k_cv_ring=_unpad_c(es.k_cv_ring),
+        ptr=es.ptr,
+        filled=es.filled,
+        rev_ptr=es.rev_ptr,
+        rev_filled=es.rev_filled,
+    )
+
+
 def pad_m6_state(
     state: Optional[Union[M6State, M7DeepState]],
     spec: ShapeBucketSpec,
@@ -1133,6 +1227,13 @@ def pad_m6_state(
         if state.ms_mv_state is not None
         else None
     )
+    bicausal_state = (
+        _pad_bicausal_edge_state(
+            state.bicausal_state, C0=C0, M0=M0, Cb=Cb, Mb=Mb, is_dual=is_dual, pb=pb, pc=pc
+        )
+        if state.bicausal_state is not None
+        else None
+    )
 
     return M6State(
         gru_h=gru_h,
@@ -1152,6 +1253,7 @@ def pad_m6_state(
         t_min_filled=state.t_min_filled,
         ms_cv_state=ms_cv_state,
         ms_mv_state=ms_mv_state,
+        bicausal_state=bicausal_state,
     )
 
 
@@ -1211,6 +1313,11 @@ def unpad_m6_state(
         if state.ms_mv_state is not None
         else None
     )
+    bicausal_state = (
+        _unpad_bicausal_edge_state(state.bicausal_state, B0=B0, C0=C0, M0=M0, Mb=Mb, is_dual=is_dual)
+        if state.bicausal_state is not None
+        else None
+    )
 
     return M6State(
         gru_h=gru_h,
@@ -1230,6 +1337,7 @@ def unpad_m6_state(
         t_min_filled=state.t_min_filled,
         ms_cv_state=ms_cv_state,
         ms_mv_state=ms_mv_state,
+        bicausal_state=bicausal_state,
     )
 
 
@@ -1269,41 +1377,8 @@ def pad_m7_deep_state(
         else None
     )
     has_prev = _pad_dims(state.has_prev, {0: pb}, fill_value=False)
-
-    def _pad_cm(t: torch.Tensor) -> torch.Tensor:
-        return _pad_mv_slots_axis(_pad_dims(t, {1: pc}, fill_value=0.0), M0, Mb, axis=2, is_dual=is_dual, pad_b=pb)
-
-    def _pad_c(t: torch.Tensor) -> torch.Tensor:
-        return _pad_dims(t, {0: pb, 1: pc}, fill_value=0.0)
-
-    def _pad_m(t: torch.Tensor) -> torch.Tensor:
-        return _pad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, pad_b=pb)
-
-    edge_state = BiCausalEdgePipeState(
-        fwd_num_f=_pad_cm(es.fwd_num_f),
-        fwd_sq_f=_pad_c(es.fwd_sq_f),
-        fwd_sk_f=_pad_m(es.fwd_sk_f),
-        fwd_w_f=_pad_m(es.fwd_w_f),
-        fwd_num_s=_pad_cm(es.fwd_num_s),
-        fwd_sq_s=_pad_cm(es.fwd_sq_s),
-        fwd_sk_s=_pad_m(es.fwd_sk_s),
-        fwd_w_s=_pad_m(es.fwd_w_s),
-        rev_num_f=_pad_cm(es.rev_num_f),
-        rev_sq_f=_pad_m(es.rev_sq_f),
-        rev_sk_f=_pad_c(es.rev_sk_f),
-        rev_w_f=_pad_m(es.rev_w_f),
-        rev_num_s=_pad_cm(es.rev_num_s),
-        rev_sq_s=_pad_m(es.rev_sq_s),
-        rev_sk_s=_pad_cm(es.rev_sk_s),
-        rev_w_s=_pad_m(es.rev_w_s),
-        k_mv_ring=_pad_m(es.k_mv_ring),
-        pipe_ring=_pad_m(es.pipe_ring),
-        exc_ring=_pad_m(es.exc_ring),
-        k_cv_ring=_pad_c(es.k_cv_ring),
-        ptr=es.ptr,
-        filled=es.filled,
-        rev_ptr=es.rev_ptr,
-        rev_filled=es.rev_filled,
+    edge_state = _pad_bicausal_edge_state(
+        es, C0=C0, M0=M0, Cb=Cb, Mb=Mb, is_dual=is_dual, pb=pb, pc=pc
     )
 
     def _pad_kv(ring: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -1368,42 +1443,7 @@ def unpad_m7_deep_state(
         else None
     )
     has_prev = state.has_prev[:B0].contiguous()
-
-    def _unpad_cm(t: torch.Tensor) -> torch.Tensor:
-        return _unpad_mv_slots_axis(t[:, :C0], M0, Mb, axis=2, is_dual=is_dual, orig_b=B0).contiguous()
-
-    def _unpad_c(t: torch.Tensor) -> torch.Tensor:
-        return t[:B0, :C0].contiguous()
-
-    def _unpad_m(t: torch.Tensor) -> torch.Tensor:
-        return _unpad_mv_slots_axis(t, M0, Mb, axis=1, is_dual=is_dual, orig_b=B0).contiguous()
-
-    edge_state = BiCausalEdgePipeState(
-        fwd_num_f=_unpad_cm(es.fwd_num_f),
-        fwd_sq_f=_unpad_c(es.fwd_sq_f),
-        fwd_sk_f=_unpad_m(es.fwd_sk_f),
-        fwd_w_f=_unpad_m(es.fwd_w_f),
-        fwd_num_s=_unpad_cm(es.fwd_num_s),
-        fwd_sq_s=_unpad_cm(es.fwd_sq_s),
-        fwd_sk_s=_unpad_m(es.fwd_sk_s),
-        fwd_w_s=_unpad_m(es.fwd_w_s),
-        rev_num_f=_unpad_cm(es.rev_num_f),
-        rev_sq_f=_unpad_m(es.rev_sq_f),
-        rev_sk_f=_unpad_c(es.rev_sk_f),
-        rev_w_f=_unpad_m(es.rev_w_f),
-        rev_num_s=_unpad_cm(es.rev_num_s),
-        rev_sq_s=_unpad_m(es.rev_sq_s),
-        rev_sk_s=_unpad_cm(es.rev_sk_s),
-        rev_w_s=_unpad_m(es.rev_w_s),
-        k_mv_ring=_unpad_m(es.k_mv_ring),
-        pipe_ring=_unpad_m(es.pipe_ring),
-        exc_ring=_unpad_m(es.exc_ring),
-        k_cv_ring=_unpad_c(es.k_cv_ring),
-        ptr=es.ptr,
-        filled=es.filled,
-        rev_ptr=es.rev_ptr,
-        rev_filled=es.rev_filled,
-    )
+    edge_state = _unpad_bicausal_edge_state(es, B0=B0, C0=C0, M0=M0, Mb=Mb, is_dual=is_dual)
 
     def _unpad_kv(ring: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
         if ring is None:

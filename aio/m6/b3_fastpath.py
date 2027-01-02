@@ -73,6 +73,7 @@ from aio.m6.dual_rollout import (
     compute_best_of_3_outcomes_and_weights,
     mask_survival_crash_tail,
 )
+from aio.m6.edge_pipe_v2 import BiCausalEdgePipeState
 from aio.m6.gauge_aug import (
     GaugeAugBatch,
     apply_gauge_to_obs,
@@ -91,6 +92,7 @@ from aio.m6.model import (
     M6Policy,
     M6State,
     _align_mv_leading,
+    _cat_m6_states,
     _obs_for_mv_slew,
     box_v2_to_slew_action,
     box_v2_to_y,
@@ -98,6 +100,7 @@ from aio.m6.model import (
     resolve_mv_box_span,
     slew_action_to_box_v2,
 )
+from aio.m7.deep_policy import M7DeepState
 from hflash.control.dmc import DMCSolver, StepResponseModel
 from hflash.core.step import observe as hflash_observe, step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
@@ -524,6 +527,361 @@ def expand_aiom2_controller_state(
     return out
 
 
+def _canonicalize_ring_dim2(
+    ring: torch.Tensor,
+    ptr: int,
+    filled: int,
+    max_lag: int,
+) -> torch.Tensor:
+    """Re-pack circular ring `(B, K, max_lag + 1, D)` chronologically into `[:max_lag]` matching `forward_seq`."""
+    w_p = max_lag + 1
+    if max_lag <= 0 or int(ring.shape[2]) != w_p:
+        return ring
+    dev = ring.device
+    lags = torch.arange(max_lag, 0, -1, device=dev, dtype=torch.long)
+    slots = (int(ptr) - lags) % w_p
+    valid = (lags <= int(filled)).to(dtype=ring.dtype)
+    pref = ring.index_select(2, slots) * valid.view(1, 1, max_lag, *([1] * (ring.ndim - 3)))
+    out = torch.zeros_like(ring)
+    out[:, :, :max_lag] = pref
+    return out
+
+
+def _canonicalize_bicausal_state(es: BiCausalEdgePipeState) -> BiCausalEdgePipeState:
+    w_fwd = int(es.k_mv_ring.shape[2])
+    max_lag = max(0, w_fwd - 1)
+    if max_lag > 0 and int(es.ptr) != max_lag:
+        k_mv_r = _canonicalize_ring_dim2(es.k_mv_ring, es.ptr, es.filled, max_lag)
+        p_r = _canonicalize_ring_dim2(es.pipe_ring, es.ptr, es.filled, max_lag)
+        e_r = _canonicalize_ring_dim2(es.exc_ring, es.ptr, es.filled, max_lag)
+        ptr_n = max_lag
+        fill_n = min(int(es.filled), max_lag)
+    else:
+        k_mv_r, p_r, e_r, ptr_n, fill_n = es.k_mv_ring, es.pipe_ring, es.exc_ring, int(es.ptr), int(es.filled)
+
+    w_rev = int(es.k_cv_ring.shape[2])
+    max_rev_lag = max(0, w_rev - 1)
+    if max_rev_lag > 0 and int(es.rev_ptr) != max_rev_lag:
+        k_cv_r = _canonicalize_ring_dim2(es.k_cv_ring, es.rev_ptr, es.rev_filled, max_rev_lag)
+        rptr_n = max_rev_lag
+        rfill_n = min(int(es.rev_filled), max_rev_lag)
+    else:
+        k_cv_r, rptr_n, rfill_n = es.k_cv_ring, int(es.rev_ptr), int(es.rev_filled)
+
+    return BiCausalEdgePipeState(
+        fwd_num_f=es.fwd_num_f, fwd_sq_f=es.fwd_sq_f, fwd_sk_f=es.fwd_sk_f, fwd_w_f=es.fwd_w_f,
+        fwd_num_s=es.fwd_num_s, fwd_sq_s=es.fwd_sq_s, fwd_sk_s=es.fwd_sk_s, fwd_w_s=es.fwd_w_s,
+        rev_num_f=es.rev_num_f, rev_sq_f=es.rev_sq_f, rev_sk_f=es.rev_sk_f, rev_w_f=es.rev_w_f,
+        rev_num_s=es.rev_num_s, rev_sq_s=es.rev_sq_s, rev_sk_s=es.rev_sk_s, rev_w_s=es.rev_w_s,
+        k_mv_ring=k_mv_r, pipe_ring=p_r, exc_ring=e_r, k_cv_ring=k_cv_r,
+        ptr=ptr_n, filled=fill_n, rev_ptr=rptr_n, rev_filled=rfill_n,
+    )
+
+
+def _canonicalize_kv_ring(
+    t_k_ring: Optional[torch.Tensor],
+    t_v_ring: Optional[torch.Tensor],
+    t_ptr: int,
+    step_count: int,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], int]:
+    if t_k_ring is None or t_v_ring is None:
+        return t_k_ring, t_v_ring, int(t_ptr)
+    W = int(t_k_ring.shape[4])
+    if W <= 0:
+        return t_k_ring, t_v_ring, int(t_ptr)
+    L_used = min(W, max(0, int(step_count)))
+    t_ptr_canon = L_used % W
+    if int(t_ptr) == t_ptr_canon:
+        return t_k_ring, t_v_ring, t_ptr_canon
+    dev = t_k_ring.device
+    if L_used >= W:
+        slots = (int(t_ptr) + torch.arange(W, device=dev, dtype=torch.long)) % W
+        tk_n = t_k_ring.transpose(0, 1).index_select(4, slots).contiguous().transpose(0, 1)
+        tv_n = t_v_ring.transpose(0, 1).index_select(4, slots).contiguous().transpose(0, 1)
+        return tk_n, tv_n, 0
+    if L_used <= 0:
+        return (
+            torch.zeros_like(t_k_ring.transpose(0, 1)).transpose(0, 1),
+            torch.zeros_like(t_v_ring.transpose(0, 1)).transpose(0, 1),
+            0,
+        )
+    slots = (int(t_ptr) - torch.arange(L_used, 0, -1, device=dev, dtype=torch.long)) % W
+    tk_lm = torch.zeros_like(t_k_ring.transpose(0, 1))
+    tv_lm = torch.zeros_like(t_v_ring.transpose(0, 1))
+    tk_lm[:, :, :, :, :L_used] = t_k_ring.transpose(0, 1).index_select(4, slots)
+    tv_lm[:, :, :, :, :L_used] = t_v_ring.transpose(0, 1).index_select(4, slots)
+    return tk_lm.contiguous().transpose(0, 1), tv_lm.contiguous().transpose(0, 1), t_ptr_canon
+
+
+def canonicalize_policy_state_rings(
+    state: Union[M6State, M7DeepState],
+) -> Union[M6State, M7DeepState]:
+    """Align `step()` and `forward_seq()` ring buffers to identical chronological layout & pointers."""
+    tk_n, tv_n, t_ptr_n = _canonicalize_kv_ring(state.t_k_ring, state.t_v_ring, state.t_ptr, state.step_count)
+    if isinstance(state, M7DeepState):
+        return M7DeepState(
+            gru_h=state.gru_h,
+            prev_h=state.prev_h,
+            ms_state=state.ms_state,
+            edge_state=_canonicalize_bicausal_state(state.edge_state),
+            has_prev=state.has_prev,
+            step_count=state.step_count,
+            t_k_ring=tk_n,
+            t_v_ring=tv_n,
+            t_filled=state.t_filled,
+            t_ptr=t_ptr_n,
+            t_all_full=state.t_all_full,
+            t_min_filled=state.t_min_filled,
+            t_max_filled=state.t_max_filled,
+        )
+    w_p = int(state.k_ring.shape[2])
+    max_lag = max(0, w_p - 1)
+    if max_lag > 0 and int(state.ptr) != max_lag:
+        k_r = _canonicalize_ring_dim2(state.k_ring, state.ptr, state.filled, max_lag)
+        p_r = _canonicalize_ring_dim2(state.pipe_ring, state.ptr, state.filled, max_lag)
+        ptr_n = max_lag
+        fill_n = min(int(state.filled), max_lag)
+    else:
+        k_r, p_r, ptr_n, fill_n = state.k_ring, state.pipe_ring, int(state.ptr), int(state.filled)
+    bc_n = _canonicalize_bicausal_state(state.bicausal_state) if state.bicausal_state is not None else None
+    return M6State(
+        gru_h=state.gru_h,
+        prev_h=state.prev_h,
+        edge_ema=state.edge_ema,
+        k_ring=k_r,
+        pipe_ring=p_r,
+        has_prev=state.has_prev,
+        ptr=ptr_n,
+        filled=fill_n,
+        step_count=state.step_count,
+        t_k_ring=tk_n,
+        t_v_ring=tv_n,
+        t_filled=state.t_filled,
+        t_ptr=t_ptr_n,
+        t_all_full=state.t_all_full,
+        t_min_filled=state.t_min_filled,
+        ms_cv_state=state.ms_cv_state,
+        ms_mv_state=state.ms_mv_state,
+        bicausal_state=bc_n,
+    )
+
+
+def clone_policy_state_to_device(
+    state: Union[M6State, M7DeepState],
+    device: Union[str, torch.device],
+    *,
+    pin_memory: bool = False,
+    non_blocking: bool = False,
+) -> Union[M6State, M7DeepState]:
+    """Detach and move `M6State`/`M7DeepState` to `device`, ALWAYS cloning so buffers never alias."""
+    tgt = torch.device(device)
+    do_pin = bool(pin_memory) and tgt.type == "cpu"
+
+    def _mv(t: torch.Tensor) -> torch.Tensor:
+        out = t.detach().to(device=tgt, non_blocking=non_blocking)
+        if out.data_ptr() == t.data_ptr():
+            out = out.clone()
+        else:
+            out = out.contiguous()
+        return out.pin_memory() if do_pin else out
+
+    def _mv_kv(t: torch.Tensor) -> torch.Tensor:
+        lm = t.transpose(0, 1).detach().to(device=tgt, non_blocking=non_blocking)
+        if lm.data_ptr() == t.data_ptr():
+            lm = lm.clone()
+        lm = lm.contiguous()
+        if do_pin:
+            lm = lm.pin_memory()
+        return lm.transpose(0, 1)
+
+    return state._map(_mv, kv_fn=_mv_kv)
+
+
+def slice_policy_state(
+    state: Union[M6State, M7DeepState],
+    sl: slice,
+) -> Union[M6State, M7DeepState]:
+    """Slice `M6State`/`M7DeepState` along batch dim 0 for micro-batched Truncated-BPTT."""
+    B = int(state.gru_h.shape[0])
+    start, stop, step = sl.indices(B)
+    idx = torch.arange(start, stop, step, device=state.gru_h.device, dtype=torch.long)
+    return M6Policy.select_state(state, idx)  # type: ignore[arg-type, return-value]
+
+
+@torch.no_grad()
+def attach_tbptt_init_states(
+    traj: dict[str, Any],
+    *,
+    policy: M6Policy,
+    seg_len: int,
+    n_segs: int,
+    compact_ms: bool,
+    device: torch.device,
+    ac_type: str = "cpu",
+    use_bf16: bool = False,
+    stu_seg_snaps: Optional[Sequence[Union[M6State, M7DeepState]]] = None,
+    stu_traj_rows: Optional[torch.Tensor] = None,
+    stu_snap_indices: Optional[torch.Tensor] = None,
+    pin_cpu: bool = False,
+) -> None:
+    """Attach detached CPU-offloaded per-segment initial states to a continuous multi-segment `traj`.
+
+    - Segment `0` always starts from `state=None` at `t=0`.
+    - For `seg = 1 .. n_segs - 1`, rows originating from Student (`stu_traj_rows`) directly use
+      their exact live detached rollout snapshots (`stu_seg_snaps[seg - 1]`), while any non-Student
+      kept rows (e.g. OmniPlan / EMA / Oracle winners) obtain their exact detached `policy` state
+      along the winning trajectory via `@torch.no_grad()` `policy.forward_seq`.
+    - Ring pointers are canonicalized across both sources so `forward_seq(..., state=init_st)`
+      matches continuous step-by-step rollout across every segment seam to `< 1e-5`.
+    """
+    n_s = int(n_segs)
+    s_len = int(seg_len)
+    if n_s <= 1 or s_len <= 0:
+        return
+    B_out = int(traj["cv_feat"].shape[0])
+    T_tot = int(traj["cv_feat"].shape[1])
+    pre = int(traj["pre_steps"])
+    t_ctrl = T_tot - pre
+    if B_out <= 0 or t_ctrl <= s_len:
+        return
+
+    C, M = int(traj["cv_feat"].shape[2]), int(traj["mv_feat"].shape[2])
+    n_boundaries = n_s - 1
+
+    has_stu_snaps = (
+        stu_seg_snaps is not None
+        and len(stu_seg_snaps) >= n_boundaries
+        and stu_traj_rows is not None
+        and stu_snap_indices is not None
+        and int(stu_traj_rows.numel()) > 0
+    )
+    stu_rows_cpu = (
+        stu_traj_rows.detach().to(device="cpu", dtype=torch.long)
+        if has_stu_snaps and stu_traj_rows is not None
+        else torch.empty((0,), dtype=torch.long)
+    )
+    stu_snap_idx_cpu = (
+        stu_snap_indices.detach().to(device="cpu", dtype=torch.long)
+        if has_stu_snaps and stu_snap_indices is not None
+        else torch.empty((0,), dtype=torch.long)
+    )
+    is_stu_row = torch.zeros((B_out,), dtype=torch.bool)
+    if int(stu_rows_cpu.numel()) > 0:
+        is_stu_row[stu_rows_cpu] = True
+    other_rows_cpu = (~is_stu_row).nonzero(as_tuple=False).flatten()
+
+    # Replay non-Student kept rows through segments 0 .. n_segs - 2 in @torch.no_grad() micro-batches
+    other_snaps: list[Optional[Union[M6State, M7DeepState]]] = [None] * n_boundaries
+    n_other = int(other_rows_cpu.numel())
+    if n_other > 0:
+        mb_r = max(1, min(n_other, resolve_relabel_micro_batch(C, M, seq_len=pre + s_len, is_public_ref=True)))
+        per_seg_chunks: list[list[Union[M6State, M7DeepState]]] = [[] for _ in range(n_boundaries)]
+        for b0 in range(0, n_other, mb_r):
+            b1 = min(n_other, b0 + mb_r)
+            r_idx = other_rows_cpu[b0:b1]
+            cur_st: Optional[Union[M6State, M7DeepState]] = None
+            for seg_i in range(n_boundaries):
+                t_a = 0 if seg_i == 0 else (pre + seg_i * s_len)
+                t_b = pre + (seg_i + 1) * s_len
+                seq_mb = tuple(traj[k].index_select(0, r_idx)[:, t_a:t_b].to(device, non_blocking=True) for k in _SEQ_KEYS)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=use_bf16):
+                    out_s = policy.forward_seq(*seq_mb, state=cur_st, compact_ms=bool(compact_ms))
+                cur_st = out_s["state"]
+                assert cur_st is not None
+                per_seg_chunks[seg_i].append(
+                    clone_policy_state_to_device(canonicalize_policy_state_rings(cur_st), "cpu", pin_memory=pin_cpu)
+                )
+        for seg_i in range(n_boundaries):
+            chunks_s = per_seg_chunks[seg_i]
+            other_snaps[seg_i] = chunks_s[0] if len(chunks_s) == 1 else _cat_m6_states(chunks_s)  # type: ignore[arg-type]
+
+    seg_init_states: list[Optional[Union[M6State, M7DeepState]]] = [None]
+    for seg_i in range(n_boundaries):
+        st_stu_sel: Optional[Union[M6State, M7DeepState]] = None
+        if has_stu_snaps and stu_seg_snaps is not None and int(stu_rows_cpu.numel()) > 0:
+            raw_snap = stu_seg_snaps[seg_i]
+            sel_s = M6Policy.select_state(raw_snap, stu_snap_idx_cpu)  # type: ignore[arg-type]
+            st_stu_sel = clone_policy_state_to_device(
+                canonicalize_policy_state_rings(sel_s), "cpu", pin_memory=pin_cpu  # type: ignore[arg-type]
+            )
+        st_oth = other_snaps[seg_i]
+        if st_stu_sel is not None and st_oth is None:
+            if torch.equal(stu_rows_cpu, torch.arange(B_out, dtype=torch.long)):
+                merged = st_stu_sel
+            else:
+                inv = torch.empty((B_out,), dtype=torch.long)
+                inv[stu_rows_cpu] = torch.arange(B_out, dtype=torch.long)
+                merged = M6Policy.select_state(st_stu_sel, inv)  # type: ignore[arg-type]
+        elif st_oth is not None and st_stu_sel is None:
+            merged = st_oth
+        else:
+            assert st_stu_sel is not None and st_oth is not None
+            if (
+                st_stu_sel.t_k_ring is not None
+                and st_oth.t_k_ring is not None
+                and st_stu_sel.t_k_ring.dtype != st_oth.t_k_ring.dtype
+            ):
+                kv_dt = st_stu_sel.t_k_ring.dtype
+                st_oth = st_oth._map(
+                    lambda t: t,
+                    kv_fn=lambda t: t.transpose(0, 1).to(dtype=kv_dt).contiguous().transpose(0, 1),
+                )
+            cat_st = _cat_m6_states([st_stu_sel, st_oth])  # type: ignore[list-item]
+            perm = torch.cat((stu_rows_cpu, other_rows_cpu), dim=0)
+            inv = torch.empty((B_out,), dtype=torch.long)
+            inv[perm] = torch.arange(B_out, dtype=torch.long)
+            merged = M6Policy.select_state(cat_st, inv)  # type: ignore[arg-type]
+        seg_init_states.append(merged)
+
+    traj["tbptt_seg_len"] = int(s_len)
+    traj["tbptt_init_states"] = seg_init_states
+
+
+def compute_b3_cascade_visibility_block_mask(
+    *,
+    mm_orig: torch.Tensor,
+    outer_pi_orig: Optional[torch.Tensor],
+    mv_sign_known_0: torch.Tensor,
+    mv_wp_dir_known_0: Optional[torch.Tensor] = None,
+    mv_write_auth_h: Optional[torch.Tensor] = None,
+    mv_confirmed_h: Optional[torch.Tensor] = None,
+    mv_lim_conflict_h: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return `(B,) bool` mask of units blocked from privileged Oracle by strict cascade visibility.
+
+    Enforces `#8310245457` §3 on active `outer_pi_sp` ports:
+      - Certified upper-SP -> CV direction (`mv_wp_dir_known > 0.5` when present AND `|gain_sign| > 0.5`)
+      - Active write authority (`mv_write_auth > 0.5` when present) and confirmed/accepted transport
+        (`mv_confirmed > 0.5` when present, `mv_lim_conflict < 0.5` when present).
+    Any unit with >= 1 active `outer_pi_sp` port failing either check is excluded from privileged
+    Branch 2 Oracle competition so ONLY public policies (Student vs OmniPlan / frozen ref) compete.
+    """
+    dev = mm_orig.device
+    B = int(mm_orig.shape[0])
+    if outer_pi_orig is None:
+        return torch.zeros((B,), device=dev, dtype=torch.bool)
+    opi_act = outer_pi_orig.to(device=dev, dtype=torch.bool) & mm_orig.to(device=dev, dtype=torch.bool)
+    if not bool(opi_act.any().item()):
+        return torch.zeros((B,), device=dev, dtype=torch.bool)
+
+    def _to_bm(v: Any) -> torch.Tensor:
+        t = v.to(device=dev) if isinstance(v, torch.Tensor) else torch.as_tensor(v, device=dev)
+        return t
+
+    dir_ok = mv_sign_known_0.to(device=dev, dtype=torch.bool)
+    if mv_wp_dir_known_0 is not None:
+        dir_ok = dir_ok & (_to_bm(mv_wp_dir_known_0) > 0.5)
+    auth_ok = torch.ones_like(opi_act)
+    if mv_write_auth_h is not None:
+        auth_ok = auth_ok & (_to_bm(mv_write_auth_h) > 0.5)
+    if mv_confirmed_h is not None:
+        auth_ok = auth_ok & (_to_bm(mv_confirmed_h) > 0.5)
+    if mv_lim_conflict_h is not None:
+        auth_ok = auth_ok & (_to_bm(mv_lim_conflict_h) < 0.5)
+    port_blocked = opi_act & (~(dir_ok & auth_ok))
+    return port_blocked.any(dim=-1)
+
+
 def _compute_b3_mv_need_id_mask(
     *,
     mm_orig: torch.Tensor,
@@ -558,8 +916,14 @@ def compute_b3_handoff_eligibility(
     gen_prior_mask: Optional[PriorDisclosureMask] = None,
     blind_start: int = BLIND_START,
     allow_cold_dual_oracle: bool = False,
+    strict_cascade_visibility: bool = False,
+    outer_pi_orig: Optional[torch.Tensor] = None,
+    mv_wp_dir_known_0: Optional[torch.Tensor] = None,
+    mv_write_auth_h: Optional[torch.Tensor] = None,
+    mv_confirmed_h: Optional[torch.Tensor] = None,
+    mv_lim_conflict_h: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute strict Art. 3 + quiet handoff eligibility `(ora_eligible_u, quiet_mask_u, blind_unexcited_u)`.
+    """Compute strict Art. 3 + quiet + optional cascade visibility eligibility `(ora_eligible_u, quiet_mask_u, blind_unexcited_u)`.
 
     When `allow_cold_dual_oracle=False` (default, 100% legacy parity), any unit with unexcited
     unknown-sign (`dual_mv`) or hidden-pair MVs (`blind_unexcited_u == True`) is permanently blocked
@@ -568,6 +932,11 @@ def compute_b3_handoff_eligibility(
     Branch 2 ONLY behind `ColdDualCausalProbeGate`, which enforces a strictly public, sign-agnostic,
     zero-mean reversible commissioning probe and blocks ALL privileged Oracle execution & labels on
     unexcited MVs until `cum_du > 1e-3` AND `k_sim >= max(blind_start, k_first_exc + probe_steps)`.
+    When `strict_cascade_visibility=True` (`#8310245457` §3), any unit with an active `outer_pi_sp`
+    port whose upper-SP -> CV direction is uncertified (`mv_wp_dir_known == 0` / `|gain_sign| == 0`)
+    OR whose write authority/transport acceptance is inactive at handoff (`mv_write_auth == 0` or
+    `mv_confirmed == 0`) is strictly excluded from privileged Branch 2 Oracle competition (even when
+    `allow_cold_dual_oracle=True` or warm history ran) so only public policies compete.
     Quiet plants (`quiet_mask_u == True`) are ALWAYS strictly blocked (`ora_eligible_u = False`).
     """
     dev = mm_orig.device
@@ -586,10 +955,23 @@ def compute_b3_handoff_eligibility(
         blind_start=blind_start,
     )
     blind_unexcited_u = need_id_bm.any(dim=-1)
-    if bool(allow_cold_dual_oracle):
-        ora_eligible_u = ~quiet_mask_u
+    if bool(strict_cascade_visibility):
+        cascade_blocked_u = compute_b3_cascade_visibility_block_mask(
+            mm_orig=mm_orig,
+            outer_pi_orig=outer_pi_orig,
+            mv_sign_known_0=mv_sign_known_0,
+            mv_wp_dir_known_0=mv_wp_dir_known_0,
+            mv_write_auth_h=mv_write_auth_h,
+            mv_confirmed_h=mv_confirmed_h,
+            mv_lim_conflict_h=mv_lim_conflict_h,
+        )
     else:
-        ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)
+        cascade_blocked_u = torch.zeros((B,), device=dev, dtype=torch.bool)
+    if bool(allow_cold_dual_oracle):
+        ora_eligible_u = (~quiet_mask_u) & (~cascade_blocked_u)
+    else:
+        ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u) & (~cascade_blocked_u)
+    blind_unexcited_u = blind_unexcited_u | cascade_blocked_u
     return ora_eligible_u, quiet_mask_u, blind_unexcited_u
 
 
@@ -773,6 +1155,7 @@ class SharedPrehistoryResult:
     quiet_mask_u: torch.Tensor
     blind_unexcited_u: torch.Tensor
     mv_need_id_bm: Optional[torch.Tensor] = None
+    cascade_ora_blocked_u: Optional[torch.Tensor] = None
     # Optional expanded states (populated when `expand_repeats` or `compact_branches=True` is requested)
     batch_exp: Optional[ProcessBatch] = None
     state_exp: Optional[SimState] = None
@@ -815,6 +1198,7 @@ def replay_shared_prehistory_then_expand(
     compact_branches: bool = False,
     blind_start: int = BLIND_START,
     allow_cold_dual_oracle: bool = False,
+    strict_cascade_visibility: bool = False,
 ) -> SharedPrehistoryResult:
     """Replay causal prehistory ONCE at `1x` (`B`), then expand to `K*B` or compacted `2*B + K_elig`.
 
@@ -954,6 +1338,9 @@ def replay_shared_prehistory_then_expand(
         gen_prior_mask=gen_prior_mask,
         blind_start=blind_start,
     )
+    obs_h_casc: Optional[Mapping[str, Any]] = None
+    if bool(strict_cascade_visibility) and outer_pi_orig is not None and bool(outer_pi_orig.any().item()):
+        obs_h_casc = obs0 if pre == 0 else hflash_observe(batch, state, pre, units="normalized", unpaired=unpaired)
     ora_eligible_u, quiet_mask_u, blind_unexcited_u = compute_b3_handoff_eligibility(
         mm_orig=mm_orig,
         mv_sign_known_0=mv_sign_known_0,
@@ -964,6 +1351,26 @@ def replay_shared_prehistory_then_expand(
         gen_prior_mask=gen_prior_mask,
         blind_start=blind_start,
         allow_cold_dual_oracle=allow_cold_dual_oracle,
+        strict_cascade_visibility=strict_cascade_visibility,
+        outer_pi_orig=outer_pi_orig,
+        mv_wp_dir_known_0=(obs0_m.get("mv_wp_dir_known") if obs_h_casc is not None else None),
+        mv_write_auth_h=(obs_h_casc.get("mv_write_auth") if obs_h_casc is not None else None),
+        mv_confirmed_h=(obs_h_casc.get("mv_confirmed") if obs_h_casc is not None else None),
+        mv_lim_conflict_h=(obs_h_casc.get("mv_lim_conflict") if obs_h_casc is not None else None),
+    )
+    cascade_ora_blocked_u = (
+        compute_b3_cascade_visibility_block_mask(
+            mm_orig=mm_orig,
+            outer_pi_orig=outer_pi_orig,
+            mv_sign_known_0=mv_sign_known_0,
+            mv_wp_dir_known_0=obs0_m.get("mv_wp_dir_known"),
+            mv_write_auth_h=obs_h_casc.get("mv_write_auth"),
+            mv_confirmed_h=obs_h_casc.get("mv_confirmed"),
+            mv_lim_conflict_h=obs_h_casc.get("mv_lim_conflict"),
+        )
+        & (~quiet_mask_u)
+        if obs_h_casc is not None
+        else torch.zeros((B,), device=dev, dtype=torch.bool)
     )
 
     res = SharedPrehistoryResult(
@@ -985,6 +1392,7 @@ def replay_shared_prehistory_then_expand(
         quiet_mask_u=quiet_mask_u,
         blind_unexcited_u=blind_unexcited_u,
         mv_need_id_bm=mv_need_id_bm,
+        cascade_ora_blocked_u=cascade_ora_blocked_u,
     )
 
     if compact_branches:
@@ -2887,6 +3295,7 @@ def run_fast_best_of_3_rollout(
     skip_tripped_units: bool = True,
     oracle_cls: Optional[type[AdaptiveCausalOracleM2]] = None,
     allow_cold_dual_oracle: bool = False,
+    strict_cascade_visibility: bool = False,
     blind_start: int = BLIND_START,
     cold_probe_steps: int = 8,
     all_trip_survival_tiebreak: bool = False,
@@ -2894,6 +3303,9 @@ def run_fast_best_of_3_rollout(
     survival_min_steps: int = 32,
     survival_crash_tail_steps: int = 16,
     survival_weight_cap: float = 0.25,
+    tbptt_seg_len: Optional[int] = None,
+    policy_for_seq: Optional[M6Policy] = None,
+    export_pol_state_fn: Optional[Callable[[], Any]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any], CachedDMCSolverStats]:
     """Run complete Best-of-3 CRN rollout combining Pillars 1 + 2 + 3 with exact `0.000e+00` contract parity.
 
@@ -2961,6 +3373,7 @@ def run_fast_best_of_3_rollout(
         compact_branches=True,
         blind_start=blind_start,
         allow_cold_dual_oracle=allow_cold_dual_oracle,
+        strict_cascade_visibility=strict_cascade_visibility,
     )
     assert pre_res.compactor is not None and pre_res.compacted_rollout is not None
     comp = pre_res.compactor
@@ -3029,9 +3442,18 @@ def run_fast_best_of_3_rollout(
     aux_tr_l: list[torch.Tensor] = []
     aux_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _AUX_BUF_KEYS}
     has_lin: Optional[torch.Tensor] = None
+    eff_seg_len = int(tbptt_seg_len) if (tbptt_seg_len is not None and int(tbptt_seg_len) > 0) else 0
+    tbptt_n_segs = (int(t_ctrl) + eff_seg_len - 1) // eff_seg_len if (eff_seg_len > 0 and int(t_ctrl) > eff_seg_len) else 1
+    stu_seg_snaps: list[Union[M6State, M7DeepState]] = []
 
     for t_i in range(int(t_ctrl)):
         k_sim = int(pre_steps) + t_i
+        if tbptt_n_segs > 1 and t_i > 0 and (t_i % eff_seg_len == 0):
+            st_snap_raw = export_pol_state_fn() if export_pol_state_fn is not None else pol_st
+            if st_snap_raw is not None:
+                stu_seg_snaps.append(
+                    clone_policy_state_to_device(canonicalize_policy_state_rings(st_snap_raw), "cpu")
+                )
         obs_t = hflash_observe(batch_c, state_c, k_sim, units="normalized", unpaired=obs_unpaired)
         obs_t_m = _apply_prior_mask(obs_t, prior_c, prior_mode, gpm_c)
         obs_t_stu = apply_gauge_to_obs(obs_t_m, gauge_c)
@@ -3481,9 +3903,34 @@ def run_fast_best_of_3_rollout(
         pin_cpu=pin_cpu,
     )
     traj["compact_ms"] = bool(compact_ms)
+    if tbptt_n_segs > 1:
+        seq_pol = policy_for_seq if policy_for_seq is not None else policy
+        stu_mask_keep = (b3_sel.keep_rows % 3) == 0
+        stu_traj_rows = stu_mask_keep.nonzero(as_tuple=False).flatten()
+        stu_snap_idx = (b3_sel.keep_rows[stu_mask_keep] // 3)
+        attach_tbptt_init_states(
+            traj,
+            policy=seq_pol,
+            seg_len=eff_seg_len,
+            n_segs=tbptt_n_segs,
+            compact_ms=bool(compact_ms),
+            device=dev,
+            ac_type=ac_type,
+            use_bf16=use_bf16,
+            stu_seg_snaps=stu_seg_snaps,
+            stu_traj_rows=stu_traj_rows,
+            stu_snap_indices=stu_snap_idx,
+            pin_cpu=pin_cpu,
+        )
 
+    casc_blk_n = (
+        int(pre_res.cascade_ora_blocked_u.sum().item())
+        if pre_res.cascade_ora_blocked_u is not None
+        else 0
+    )
     telemetry: dict[str, Any] = {
         **b3_sel.telemetry,
+        "b3_cascade_ora_blocked": casc_blk_n,
         "b3_b_comp": int(B_comp),
         "b3_k_ora": int(K_ora),
         "b3_row_savings_frac": float(comp.rollout_row_savings_frac),
@@ -3505,7 +3952,11 @@ __all__ = [
     "FastWCLOracleStepOut",
     "SharedPrehistoryResult",
     "SparseB3BranchCompactor",
+    "attach_tbptt_init_states",
+    "canonicalize_policy_state_rings",
+    "clone_policy_state_to_device",
     "compact_b3_branches_for_rollout",
+    "compute_b3_cascade_visibility_block_mask",
     "compute_b3_handoff_eligibility",
     "expand_aiom2_controller_state",
     "expand_obs_tracker_by_index",
@@ -3518,6 +3969,7 @@ __all__ = [
     "scatter_b3_outcomes",
     "slice_box_geom_contiguous",
     "slice_obs_contiguous",
+    "slice_policy_state",
     "slice_sim_state_contiguous",
     "solve_dmc_cached",
 ]
