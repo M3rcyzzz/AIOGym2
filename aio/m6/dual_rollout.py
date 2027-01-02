@@ -199,6 +199,7 @@ def pack_dual_trajectory(
     aux_trusted_mask: Optional[Union[torch.Tensor, Sequence[torch.Tensor]]] = None,
     rma_targets: Optional[Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
     plan_mask: Optional[torch.Tensor] = None,
+    is_survival_win: Optional[torch.Tensor] = None,
     pin_cpu: bool = False,
 ) -> dict[str, Any]:
     """Gather kept dual-rollout rows into the exact `phase1_update` trajectory dict schema."""
@@ -227,6 +228,8 @@ def pack_dual_trajectory(
         traj["aux_trusted_mask"] = g(aux_trusted_mask)
     if plan_mask is not None:
         traj["plan_mask"] = g(plan_mask)
+    if is_survival_win is not None and bool(is_survival_win.any().item()):
+        traj["is_survival_win"] = _to_cpu_pinned(is_survival_win.to(dtype=torch.bool), pin_cpu)
     return traj
 
 
@@ -386,6 +389,7 @@ class BestOf3RolloutSelection:
     is_all_trip: torch.Tensor    # (B_out,) bool
     delta_rel: torch.Tensor      # (B_tri,) float32 bounded relative regret of Student vs winner in [-1, +1]
     telemetry: dict[str, Any]
+    is_survival_win: Optional[torch.Tensor] = None  # (B_out,) bool modifier for all-trip survival tie-break wins
 
 
 def _reduce_branch_cost(cost: torch.Tensor, name: str) -> torch.Tensor:
@@ -419,6 +423,13 @@ def compute_best_of_3_outcomes_and_weights(
     eps_j: float = 0.05,
     use_omni: bool = True,
     blind_mask: Optional[torch.Tensor] = None,
+    alive_steps_stu: Optional[torch.Tensor] = None,
+    alive_steps_omni: Optional[torch.Tensor] = None,
+    alive_steps_ora: Optional[torch.Tensor] = None,
+    all_trip_survival_tiebreak: bool = False,
+    survival_margin_steps: int = 16,
+    survival_min_steps: int = 32,
+    survival_weight_cap: float = 0.25,
 ) -> BestOf3RolloutSelection:
     """Compute safety-first, anti-leak Best-of-3 CRN selection: `argmin(Student, OmniPlan, Damped-WCL-Oracle)`.
 
@@ -518,9 +529,63 @@ def compute_best_of_3_outcomes_and_weights(
     omni_win_u = (~ora_win_u) & omni_win_so
     stu_win_u = (~ora_win_u) & stu_win_so
     tie_u = (~ora_win_u) & tie_so
-    all_trip_u = (~ora_win_u) & both_trip_so
+    # Raw all-failure mask is NEVER mutated so `b3_all_trip_rate` and safe win rates remain exact.
+    raw_all_trip_u = (~ora_win_u) & both_trip_so
+    all_trip_unrescued_u = raw_all_trip_u
 
-    # Per-unit winner index: 0=Student, 1=OmniPlan (incl. safe S-O ties), 2=Oracle, -1=all tripped
+    # Optional all-trip survival-time tie-break (OFF by default): when all 3 branches trip, surviving
+    # meaningfully longer can optionally provide a strictly down-weighted scalar loss term (`<= survival_weight_cap`,
+    # normalized separately from `b3_balanced` so down-weighting NEVER cancels) on the earlier pre-crash
+    # prefix, while preserving raw `raw_all_trip_u` telemetry and strict Art. 3 quiet/blind Oracle blocking.
+    surv_omni_u = torch.zeros_like(raw_all_trip_u)
+    surv_ora_u = torch.zeros_like(raw_all_trip_u)
+    w_surv_u = torch.zeros_like(j_stu)
+    if (
+        bool(all_trip_survival_tiebreak)
+        and alive_steps_stu is not None
+        and alive_steps_omni is not None
+        and alive_steps_ora is not None
+        and b_tri > 0
+    ):
+        for nm_a, t_a in (
+            ("alive_steps_stu", alive_steps_stu),
+            ("alive_steps_omni", alive_steps_omni),
+            ("alive_steps_ora", alive_steps_ora),
+        ):
+            if t_a.shape != (b_tri,):
+                raise ValueError(f"Expected {nm_a} shape ({b_tri},), got {tuple(t_a.shape)}")
+        s_marg = max(1, int(survival_margin_steps))
+        s_min = max(1, int(survival_min_steps))
+        s_wcap = max(0.0, min(1.0, float(survival_weight_cap)))
+        t_stu = alive_steps_stu.to(device=dev, dtype=torch.float32)
+        t_omni = alive_steps_omni.to(device=dev, dtype=torch.float32)
+        t_ora_raw = alive_steps_ora.to(device=dev, dtype=torch.float32)
+        # Strict anti-leak gate: ineligible / quiet / blind units can NEVER select Oracle in survival tie-break!
+        t_ora_eff = torch.where(ora_eff_elig, t_ora_raw, torch.full_like(t_ora_raw, -1.0))
+
+        # Prefer public OmniPlan on ties; Oracle wins survival tie-break iff strictly eligible and survives longer.
+        ora_beats_omni_surv = ora_eff_elig & (t_ora_eff > t_omni)
+        t_best = torch.where(ora_beats_omni_surv, t_ora_eff, t_omni)
+        can_surv_rescue = raw_all_trip_u & (t_best >= float(s_min)) & ((t_best - t_stu) >= float(s_marg))
+        surv_ora_u = can_surv_rescue & ora_beats_omni_surv
+        surv_omni_u = can_surv_rescue & (~ora_beats_omni_surv)
+
+        t_horizon = (
+            float(cost_stu.shape[1])
+            if (cost_stu.ndim == 2 and int(cost_stu.shape[1]) > 0)
+            else float(max(s_min, 1))
+        )
+        rel_surv_gain = ((t_best - t_stu) / max(t_horizon, 1.0)).clamp(0.0, 1.0)
+        # Strict scalar down-weight in `(0, survival_weight_cap]` applied AFTER unweighted normalization.
+        w_surv_lo = min(0.05, s_wcap)
+        w_surv_u = torch.where(
+            can_surv_rescue,
+            w_surv_lo + (s_wcap - w_surv_lo) * rel_surv_gain,
+            torch.zeros_like(j_stu),
+        )
+        all_trip_unrescued_u = raw_all_trip_u & (~can_surv_rescue)
+
+    # Per-unit winner index: 0=Student, 1=OmniPlan (incl. safe S-O ties), 2=Oracle, -1=all tripped (incl. survival tie-break)
     winner = torch.full((b_tri,), -1, device=dev, dtype=torch.long)
     winner = torch.where(stu_win_u, torch.zeros_like(winner), winner)
     winner = torch.where(omni_win_u | tie_u, torch.ones_like(winner), winner)
@@ -541,13 +606,16 @@ def compute_best_of_3_outcomes_and_weights(
     ) * q_mult
     w_o = torch.where(
         omni_win_u, w_omni_win,
-        torch.where(tie_u, torch.full_like(delta_rel, w_lo), torch.zeros_like(delta_rel)),
+        torch.where(
+            tie_u, torch.full_like(delta_rel, w_lo),
+            torch.where(surv_omni_u, w_surv_u, torch.zeros_like(delta_rel)),
+        ),
     ) * q_mult
-    w_c = torch.where(ora_win_u, w_ora_win, torch.zeros_like(delta_rel))
+    w_c = torch.where(ora_win_u, w_ora_win, torch.where(surv_ora_u, w_surv_u, torch.zeros_like(delta_rel)))
 
-    keep_s = stu_win_u | all_trip_u | dag_u
-    keep_o = omni_win_u | tie_u
-    keep_c = ora_win_u
+    keep_s = stu_win_u | all_trip_unrescued_u | dag_u
+    keep_o = omni_win_u | tie_u | surv_omni_u
+    keep_c = ora_win_u | surv_ora_u
 
     keep_3 = torch.stack((keep_s, keep_o, keep_c), dim=1).reshape(-1)
     w_3 = torch.stack((w_s, w_o, w_c), dim=1).reshape(-1)
@@ -559,16 +627,21 @@ def compute_best_of_3_outcomes_and_weights(
     is_omni_win = torch.stack((zeros_u, omni_win_u | tie_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
     is_ora_win = torch.stack((zeros_u, zeros_u, ora_win_u), dim=1).reshape(-1).index_select(0, keep_rows)
     is_stu_dagger = torch.stack((dag_u, zeros_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
-    is_all_trip = torch.stack((all_trip_u, zeros_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    # `is_all_trip` stays True on EVERY all-failure unit (including survival tie-break rows), so
+    # `role_sum == 1` holds and survival tie-break never masquerades as a safe win!
+    is_all_trip = torch.stack((all_trip_unrescued_u, surv_omni_u, surv_ora_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    is_survival_win = torch.stack((zeros_u, surv_omni_u, surv_ora_u), dim=1).reshape(-1).index_select(0, keep_rows)
 
     ora_fin = torch.isfinite(j_ora) & ora_eff_elig
     op_ora_mean = float(j_ora[ora_fin].mean().item()) if bool(ora_fin.any().item()) else 0.0
+    surv_win_u = surv_omni_u | surv_ora_u
     telemetry: dict[str, Any] = {
         "b3_stu_win": float(stu_win_u.float().mean().item()) if b_tri > 0 else 0.0,
         "b3_omni_win": float(omni_win_u.float().mean().item()) if b_tri > 0 else 0.0,
         "b3_ora_win": float(ora_win_u.float().mean().item()) if b_tri > 0 else 0.0,
         "b3_tie_rate": float(tie_u.float().mean().item()) if b_tri > 0 else 0.0,
-        "b3_all_trip_rate": float(all_trip_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_all_trip_rate": float(raw_all_trip_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_surv_win_rate": float(surv_win_u.float().mean().item()) if b_tri > 0 else 0.0,
         "b3_ora_eligible_frac": float(ora_eff_elig.float().mean().item()) if b_tri > 0 else 0.0,
         "b3_quiet_ora_blocked": int(quiet_blocked_u.sum().item()),
         "b3_blind_ora_blocked": int(blind_blocked_u.sum().item()),
@@ -595,7 +668,34 @@ def compute_best_of_3_outcomes_and_weights(
         is_all_trip=is_all_trip,
         delta_rel=delta_rel,
         telemetry=telemetry,
+        is_survival_win=is_survival_win,
     )
+
+
+def mask_survival_crash_tail(
+    act_mask: torch.Tensor,
+    alive_ctrl: torch.Tensor,
+    keep_row_indices: torch.Tensor,
+    is_survival_win: Optional[torch.Tensor],
+    *,
+    crash_tail_steps: int = 16,
+) -> None:
+    """In-place mask out the final `crash_tail_steps` pre-trip ticks on all-trip survival-win rows.
+
+    Prevents BC from imitating the fatal action tail leading into a survival-win branch's own trip,
+    restricting supervision strictly to its earlier stabilizing prefix `[0, alive_steps - crash_tail_steps)`.
+    """
+    if is_survival_win is None or int(crash_tail_steps) <= 0 or int(act_mask.shape[1]) <= 0:
+        return
+    if not bool(is_survival_win.any().item()):
+        return
+    surv_rows = keep_row_indices[is_survival_win].to(device=act_mask.device, dtype=torch.long)
+    t_len = int(act_mask.shape[1])
+    t_idx = torch.arange(t_len, device=act_mask.device, dtype=torch.long)[None, :]
+    alive_cnt = alive_ctrl.index_select(0, surv_rows).to(device=act_mask.device, dtype=torch.long).sum(dim=1)
+    cutoff = (alive_cnt - int(crash_tail_steps)).clamp_min(0)
+    keep_prefix = t_idx < cutoff[:, None]
+    act_mask[surv_rows] = act_mask[surv_rows] & keep_prefix[:, :, None]
 
 
 def stack_tri_frames(frames: Sequence[torch.Tensor], b_tri: int) -> torch.Tensor:
@@ -660,6 +760,7 @@ def pack_tri_trajectory(
     aux_trusted_mask: Optional[Union[torch.Tensor, Sequence[torch.Tensor]]] = None,
     rma_targets: Optional[Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
     plan_mask: Optional[torch.Tensor] = None,
+    is_survival_win: Optional[torch.Tensor] = None,
     pin_cpu: bool = False,
 ) -> dict[str, Any]:
     """Gather kept Best-of-3 rows into the exact `phase1_update` trajectory dict schema."""
@@ -688,6 +789,8 @@ def pack_tri_trajectory(
         traj["aux_trusted_mask"] = g(aux_trusted_mask)
     if plan_mask is not None:
         traj["plan_mask"] = g(plan_mask)
+    if is_survival_win is not None and bool(is_survival_win.any().item()):
+        traj["is_survival_win"] = _to_cpu_pinned(is_survival_win.to(dtype=torch.bool), pin_cpu)
     return traj
 
 
@@ -698,6 +801,7 @@ __all__ = [
     "compute_dual_outcomes_and_weights",
     "compute_dual_pub_flip_telemetry",
     "compute_public_target_step_cost",
+    "mask_survival_crash_tail",
     "pack_dual_trajectory",
     "pack_tri_trajectory",
     "stack_dual_frames",

@@ -71,6 +71,7 @@ from aio.m6.dual_rollout import (
     BestOf3RolloutSelection,
     _SEQ_KEYS,
     compute_best_of_3_outcomes_and_weights,
+    mask_survival_crash_tail,
 )
 from aio.m6.gauge_aug import (
     GaugeAugBatch,
@@ -1344,6 +1345,11 @@ def scatter_b3_outcomes(
     dagger_delta_min: float = 0.05,
     eps_j: float = 0.05,
     use_omni: bool = True,
+    alive_steps_comp: Optional[torch.Tensor] = None,
+    all_trip_survival_tiebreak: bool = False,
+    survival_margin_steps: int = 16,
+    survival_min_steps: int = 32,
+    survival_weight_cap: float = 0.25,
 ) -> CompactedB3Outcomes:
     """Scatter compacted `2*B + K` outcomes back into exact `compute_best_of_3_outcomes_and_weights` contract.
 
@@ -1370,6 +1376,20 @@ def scatter_b3_outcomes(
         costs_ora = torch.full_like(costs_stu, float(L_FAIL))
         safe_ora = torch.zeros(compactor.b_tri, device=dev, dtype=torch.bool)
 
+    alive_stu: Optional[torch.Tensor] = None
+    alive_omni: Optional[torch.Tensor] = None
+    alive_ora: Optional[torch.Tensor] = None
+    if alive_steps_comp is not None:
+        if alive_steps_comp.shape != (compactor.b_comp,):
+            raise ValueError(f"Expected alive_steps_comp shape ({compactor.b_comp},), got {tuple(alive_steps_comp.shape)}")
+        al_c = alive_steps_comp.to(device=dev, dtype=torch.long)
+        alive_stu = al_c[compactor.stu_slice]
+        alive_omni = al_c[compactor.omni_slice]
+        if compactor.has_oracle:
+            alive_ora = compactor.scatter_oracle_branch_to_dense(al_c[compactor.ora_slice], fill_value=0)
+        else:
+            alive_ora = torch.zeros(compactor.b_tri, device=dev, dtype=torch.long)
+
     sel = compute_best_of_3_outcomes_and_weights(
         costs_stu, safe_stu,
         costs_omni, safe_omni,
@@ -1387,6 +1407,13 @@ def scatter_b3_outcomes(
         eps_j=eps_j,
         use_omni=use_omni,
         blind_mask=blind_mask,
+        alive_steps_stu=alive_stu,
+        alive_steps_omni=alive_omni,
+        alive_steps_ora=alive_ora,
+        all_trip_survival_tiebreak=all_trip_survival_tiebreak,
+        survival_margin_steps=survival_margin_steps,
+        survival_min_steps=survival_min_steps,
+        survival_weight_cap=survival_weight_cap,
     )
     keep_comp_rows = compactor.map_dense_keep_rows_to_compacted(sel.keep_rows)
     keep_units = sel.keep_rows // 3
@@ -1420,6 +1447,7 @@ def pack_compacted_b3_trajectory(
     aux_trusted_mask: Optional[Union[torch.Tensor, Sequence[torch.Tensor]]] = None,
     rma_targets: Optional[Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
     plan_mask: Optional[torch.Tensor] = None,
+    is_survival_win: Optional[torch.Tensor] = None,
     pin_cpu: bool = False,
 ) -> dict[str, Any]:
     """Gather kept Best-of-3 rows from compacted `2*B + K` buffers into exact `pack_tri_trajectory` schema."""
@@ -1450,6 +1478,8 @@ def pack_compacted_b3_trajectory(
         traj["aux_trusted_mask"] = g(aux_trusted_mask)
     if plan_mask is not None:
         traj["plan_mask"] = g(plan_mask)
+    if is_survival_win is not None and bool(is_survival_win.any().item()):
+        traj["is_survival_win"] = _to_cpu_pinned(is_survival_win.to(dtype=torch.bool), pin_cpu)
     return traj
 
 
@@ -2859,6 +2889,11 @@ def run_fast_best_of_3_rollout(
     allow_cold_dual_oracle: bool = False,
     blind_start: int = BLIND_START,
     cold_probe_steps: int = 8,
+    all_trip_survival_tiebreak: bool = False,
+    survival_margin_steps: int = 16,
+    survival_min_steps: int = 32,
+    survival_crash_tail_steps: int = 16,
+    survival_weight_cap: float = 0.25,
 ) -> tuple[dict[str, Any], dict[str, Any], CachedDMCSolverStats]:
     """Run complete Best-of-3 CRN rollout combining Pillars 1 + 2 + 3 with exact `0.000e+00` contract parity.
 
@@ -3240,6 +3275,8 @@ def run_fast_best_of_3_rollout(
 
     pin_cpu = (dev.type == "cuda") and torch.cuda.is_available()
     c_post = torch.stack(cost_l, dim=1) if int(t_ctrl) > 0 else torch.zeros((B_comp, 0), device=dev, dtype=torch.float32)
+    alive_all_c = torch.stack(alive_l, dim=1) if alive_l else torch.zeros((B_comp, 0), device=dev, dtype=torch.bool)
+    alive_steps_comp = alive_all_c.long().sum(dim=1)
     eff_blind_mask = (
         cold_gate.effective_blind_mask(pre_res.blind_unexcited_u, comp.ora_elig_units)
         if cold_gate is not None
@@ -3259,12 +3296,16 @@ def run_fast_best_of_3_rollout(
         self_anchor=self_anchor,
         dagger_mult=dagger_mult,
         use_omni=(use_omni or branch1_is_public_ref),
+        alive_steps_comp=alive_steps_comp,
+        all_trip_survival_tiebreak=all_trip_survival_tiebreak,
+        survival_margin_steps=survival_margin_steps,
+        survival_min_steps=survival_min_steps,
+        survival_weight_cap=survival_weight_cap,
     )
     b3_sel = b3_out.selection
 
     ora_all_c = torch.stack(ora_l, dim=1) if ora_l else torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
     auth_all_c = torch.stack(auth_l, dim=1) if auth_l else torch.zeros((B_comp, 0, M), device=dev, dtype=torch.bool)
-    alive_all_c = torch.stack(alive_l, dim=1) if alive_l else torch.zeros((B_comp, 0), device=dev, dtype=torch.bool)
     mm_ctrl_c = (
         torch.stack(seq_buf["mv_mask"][int(pre_steps):], dim=1)
         if int(t_ctrl) > 0 else torch.zeros((B_comp, 0, M), device=dev, dtype=torch.float32)
@@ -3285,8 +3326,20 @@ def run_fast_best_of_3_rollout(
             & (~ucap_c_all)
         )
 
-    if bool(b3_sel.is_all_trip.any().item()):
-        act_mask_c[b3_out.keep_comp_rows[b3_sel.is_all_trip]] = False
+    unrescued_all_trip = (
+        b3_sel.is_all_trip & (~b3_sel.is_survival_win)
+        if b3_sel.is_survival_win is not None
+        else b3_sel.is_all_trip
+    )
+    if bool(unrescued_all_trip.any().item()):
+        act_mask_c[b3_out.keep_comp_rows[unrescued_all_trip]] = False
+    mask_survival_crash_tail(
+        act_mask_c,
+        alive_all_c,
+        b3_out.keep_comp_rows,
+        b3_sel.is_survival_win,
+        crash_tail_steps=int(survival_crash_tail_steps),
+    )
     if float(self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
         act_mask_c[b3_out.keep_comp_rows[b3_sel.is_stu_win]] = False
 
@@ -3402,6 +3455,9 @@ def run_fast_best_of_3_rollout(
     if need_aux and fut_l:
         is_ora_comp = comp.comp_to_branch == 2
         plan_mask_c: Optional[torch.Tensor] = act_mask_c & is_ora_comp[:, None, None]
+        if b3_sel.is_survival_win is not None and bool(b3_sel.is_survival_win.any().item()):
+            plan_mask_c = plan_mask_c.clone()
+            plan_mask_c[b3_out.keep_comp_rows[b3_sel.is_survival_win]] = False
     else:
         plan_mask_c = None
     has_lin_c = has_lin if has_lin is not None else torch.ones(B_comp, device=dev, dtype=torch.float32)
@@ -3421,6 +3477,7 @@ def run_fast_best_of_3_rollout(
         aux_targets=aux_in,
         aux_trusted_mask=(aux_tr_l if aux_tr_l else None),
         plan_mask=plan_mask_c,
+        is_survival_win=b3_sel.is_survival_win,
         pin_cpu=pin_cpu,
     )
     traj["compact_ms"] = bool(compact_ms)

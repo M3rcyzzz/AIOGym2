@@ -80,7 +80,13 @@ DAY1_WIRING_MODE_WEIGHTS: tuple[float, float, float] = (0.20, 0.40, 0.40)
 
 DAY1_DEFAULT_QUIET_PROB: float = 0.14
 DAY1_NON_QUIET_FAMILIES: frozenset[str] = frozenset(
-    ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
+    ("multi_fault_stress", "safety_trip_unstable", "grade_transition", "exothermic_cstr_direct")
+)
+# Open-loop unstable equilibria (doubling time ~10 ticks) trip during unstabilized 48..128-tick
+# open-loop warm prehistory before handover; sample cold + short pre-runaway warm starts instead
+# without altering any physical ODE/interlock difficulty.
+DAY1_OPEN_LOOP_UNSTABLE_FAMILIES: frozenset[str] = frozenset(
+    ("safety_trip_unstable", "exothermic_cstr_direct")
 )
 
 # Warm-majority prefix decks (capped to caller's max_prehistory):
@@ -88,6 +94,8 @@ DAY1_NON_QUIET_FAMILIES: frozenset[str] = frozenset(
 _DAY1_PREFIX_DECK_STANDARD: tuple[int, ...] = (0, 0, 48, 48, 64, 64, 64, 96, 96, 128, 128)
 # Slow-path Slot 2 biases toward 64/96/128 so dead > 48..128 & RHP zero-crossings arrive before handover!
 _DAY1_PREFIX_DECK_SLOW: tuple[int, ...] = (0, 64, 64, 96, 96, 96, 128, 128, 128, 128)
+# Open-loop unstable prefix deck: 60% cold (matching dev-mech-train6 u00) + 40% live perturbed warm starts (k0=8, 12)
+_DAY1_PREFIX_DECK_UNSTABLE: tuple[int, ...] = (0, 0, 0, 8, 12)
 
 # Slot 0 (Unwired multi-scale linear: short-lag majority ~75% + ~25% long_delay_rhp; ALL 14 families represented!)
 _DAY1_SLOT0_FAMS_20: tuple[str, ...] = (
@@ -248,10 +256,14 @@ def _resolve_day1_prefix_len(
     slow_bias: bool,
     max_prehistory: int,
     prefix_choices: Optional[Sequence[int]] = None,
+    unstable_cap: bool = False,
 ) -> int:
     cap = max(0, int(max_prehistory))
     if cap <= 0:
         return 0
+    if unstable_cap:
+        raw = int(_deck_pick(_DAY1_PREFIX_DECK_UNSTABLE, step_idx, base_seed, "day1_k0_unstable_v1"))
+        return min(cap, max(0, raw))
     if prefix_choices is not None and len(prefix_choices) > 0:
         valid = sorted({min(cap, max(0, int(k))) for k in prefix_choices})
         if slow_bias:
@@ -295,6 +307,8 @@ def sample_day1_wired_rich_ticket(
     wiring_mode_weights: tuple[float, float, float] = DAY1_WIRING_MODE_WEIGHTS,
     outer_pi_cross_pv_cascade_prob: float = DAY1_OUTER_PI_CROSS_PV_PROB,
     inner_pi_mistune_prob: float = DAY1_INNER_PI_MISTUNE_PROB,
+    matched_wiring_swap_prob: float = 0.0,
+    cap_unstable_prehistory: bool = True,
 ) -> SearchTicket:
     """Statelessly sample one 4-slot Day-1 mixed-wiring + short-lag-majority ticket.
 
@@ -321,6 +335,15 @@ def sample_day1_wired_rich_ticket(
     cross_p = float(outer_pi_cross_pv_cascade_prob) if use_work_order else 0.0
     mistune_p = float(inner_pi_mistune_prob) if use_work_order else 0.0
     wm_w = wiring_mode_weights if use_work_order else None
+    mws_p = max(0.0, min(1.0, float(matched_wiring_swap_prob))) if use_work_order else 0.0
+
+    def _should_mws(wired_flag: bool, sh_name: str, bsz_val: int) -> bool:
+        if not wired_flag or mws_p <= 0.0 or int(bsz_val) < 3:
+            return False
+        dims_s = _SEARCH_LINEAR_SHAPE_DIMS.get(sh_name)
+        if dims_s is None or int(dims_s[1]) < 2:
+            return False
+        return _u64_float(_mix_hash(bs, step_idx, "day1_wr_mws_v1")) < mws_p
 
     def _lin_bsz(sh_name: str) -> int:
         if sh_name == "48x20":
@@ -375,12 +398,15 @@ def sample_day1_wired_rich_ticket(
             step_idx, bs, slow_bias=(fam == "long_delay_rhp"), max_prehistory=max_prehistory, prefix_choices=prefix_choices
         )
         pre_m = "quiet_calm" if quiet else ("cold_start" if k0 == 0 else "warm_natural")
+        bsz_s1 = _lin_bsz(sh)
+        wired_s1 = bool(use_work_order)
         return SearchTicket(
             t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
-            None, None, None, pm, k0, pre_m, quiet, bool(use_work_order), _lin_bsz(sh), e_seed, w_seed, a_seed,
+            None, None, None, pm, k0, pre_m, quiet, wired_s1, bsz_s1, e_seed, w_seed, a_seed,
             outer_pi_certified_dir_prob=cert_p, wiring_mode_weights=wm_w,
             outer_pi_cross_pv_cascade_prob=cross_p,
             inner_pi_mistune_prob=(0.0 if quiet else mistune_p),
+            matched_wiring_swap=_should_mws(wired_s1, sh, bsz_s1),
         )
 
     # ------------------------------------------------------------------
@@ -436,16 +462,19 @@ def sample_day1_wired_rich_ticket(
         quiet = (hq < eff_qp) and (fam not in DAY1_NON_QUIET_FAMILIES)
         wired = bool(use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.60))
         k0 = _resolve_day1_prefix_len(
-            step_idx, bs, slow_bias=True, max_prehistory=max_prehistory, prefix_choices=prefix_choices
+            step_idx, bs, slow_bias=True, max_prehistory=max_prehistory, prefix_choices=prefix_choices,
+            unstable_cap=(bool(cap_unstable_prehistory) and (fam in DAY1_OPEN_LOOP_UNSTABLE_FAMILIES)),
         )
         pre_m = "quiet_calm" if quiet else ("cold_start" if k0 == 0 else "warm_natural")
+        bsz_s2 = _lin_bsz(sh)
         return SearchTicket(
             t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
-            None, None, None, pm, k0, pre_m, quiet, wired, _lin_bsz(sh), e_seed, w_seed, a_seed,
+            None, None, None, pm, k0, pre_m, quiet, wired, bsz_s2, e_seed, w_seed, a_seed,
             outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
             wiring_mode_weights=(wm_w if wired else None),
             outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
             inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
+            matched_wiring_swap=_should_mws(wired, sh, bsz_s2),
         )
 
     # ------------------------------------------------------------------
@@ -479,10 +508,12 @@ def sample_day1_wired_rich_ticket(
         pl = str(_deck_pick(_DAY1_MECH_DECK, s3_sub_idx, bs, "day1_s3_mech"))
         heavy = (M5_TRAIN_MECH_NX.get(pl, 8) >= 40) or (pl in M5_TRAIN_MECH_DAE)
         bsz_m = max(1, min(int(batch_size), eff_mech_heavy if heavy else int(max_batch_mech)))
-        quiet = hq < eff_qp
+        is_unstab_m = pl in DAY1_OPEN_LOOP_UNSTABLE_FAMILIES
+        quiet = (hq < eff_qp) and (pl not in DAY1_NON_QUIET_FAMILIES)
         wired = bool(use_work_order) and (hw < 0.55)
         k0 = _resolve_day1_prefix_len(
-            step_idx, bs, slow_bias=False, max_prehistory=max_prehistory, prefix_choices=prefix_choices
+            step_idx, bs, slow_bias=False, max_prehistory=max_prehistory, prefix_choices=prefix_choices,
+            unstable_cap=(bool(cap_unstable_prehistory) and is_unstab_m),
         )
         pre_m = "quiet_calm" if quiet else ("cold_start" if k0 == 0 else "warm_natural")
         return SearchTicket(
@@ -533,6 +564,7 @@ __all__ = [
     "DAY1_GAMMA",
     "DAY1_INNER_PI_MISTUNE_PROB",
     "DAY1_NON_QUIET_FAMILIES",
+    "DAY1_OPEN_LOOP_UNSTABLE_FAMILIES",
     "DAY1_OUTER_PI_CERT_PROB",
     "DAY1_OUTER_PI_CROSS_PV_PROB",
     "DAY1_WIRED_RICH_PROFILE",
