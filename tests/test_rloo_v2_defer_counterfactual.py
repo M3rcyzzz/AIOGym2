@@ -1131,11 +1131,10 @@ def test_trainer_defer_restraint_zero_offstate_gradient_w1_and_w_gt1(
 
     # Also prove W=1 inline s_0 loss matches evaluating det_defer[:, :1] directly!
     tr_ref = _make_trainer("w1_ref", 1, mb_units=4)
-    st_k0_ref = tr_ref._build_prefix_state(
-        tr_ref.model, ro_w4["prefix"], U, G, 4, 10, 6, compact_ms=bool(ro_w4["compact_ms"]), use_batch_buckets=True
+    st_u_ref = tr_ref._build_prefix_state(
+        tr_ref.model, ro_w4["prefix"], U, 4, 10, 6, compact_ms=bool(ro_w4["compact_ms"]), use_batch_buckets=True
     )
-    assert st_k0_ref is not None
-    st_u_ref = M6Policy.select_state(st_k0_ref, torch.arange(0, U * G, G, dtype=torch.long))
+    assert st_u_ref is not None
     din_1 = tuple(ro_w4["defer_obs_features"][k][:, :1] for k in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv"))
     out_ref_1 = tr_ref._forward_seq_bucketed(
         tr_ref.model, *din_1, state=st_u_ref, grad_ckpt=False, compact_ms=bool(ro_w4["compact_ms"]), use_batch_buckets=True
