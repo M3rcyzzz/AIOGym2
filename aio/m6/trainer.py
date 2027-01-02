@@ -881,6 +881,27 @@ def _phase1_scheduled_coef(start: float, final: Optional[float], step: int, tota
     return s0 + (sf - s0) * prog
 
 
+def _phase1_is_long_horizon_step(step: int, every: int, seed: int = 0) -> bool:
+    """Stateless de-aliased super-block permutation schedule for Phase 1 long-horizon steps.
+
+    Preserves exact `1 / every` frequency per `every`-step sub-block while hitting each
+    curriculum slot `(step - 1) % every` exactly once per `every * every`-step super-block,
+    eliminating modulo phase-aliasing against 4-slot curricula (e.g. `day1_wired_rich`).
+    """
+    ev = int(every)
+    s = int(step)
+    if ev <= 0 or s <= 0:
+        return False
+    if ev == 1:
+        return True
+    idx0 = s - 1
+    sub_block, pos_in_sub = divmod(idx0, ev)
+    super_block, sub_in_super = divmod(sub_block, ev)
+    perm = list(range(ev))
+    random.Random(_mix_hash(int(seed), int(super_block), "m6_lh_perm_v1")).shuffle(perm)
+    return pos_in_sub == perm[sub_in_super]
+
+
 def _policy_term_grad_norm(
     term: Optional[torch.Tensor],
     policy_params: Sequence[nn.Parameter],
@@ -2404,6 +2425,17 @@ class M6Trainer:
         eff_backend = self._resolve_compile_backend(backend)
         if eff_backend is None:
             return
+        if self.phase == "phase1" and int(self.cfg.grad_share_every) > 0:
+            # Grad-share probes call `torch.autograd.grad(..., retain_graph=True)` on the live
+            # compiled graph; disable AOTAutograd donated buffers ONLY when grad-share is active
+            # so `grad_share_every=0` keeps full `donated_buffer=True` roofline speed.
+            try:
+                import torch._functorch.config as _ft_cfg
+
+                if hasattr(_ft_cfg, "donated_buffer"):
+                    _ft_cfg.donated_buffer = False
+            except Exception:
+                pass
         eff_dynamic = (not bool(self.cfg.shape_bucketing)) if dynamic is None else bool(dynamic)
         try:
             self.policy.compile_modules(
@@ -2653,11 +2685,14 @@ class M6Trainer:
     # ------------------------------------------------------------------
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger
     # ------------------------------------------------------------------
+    def _phase1_is_long_horizon_step(self, step_idx: int) -> bool:
+        return int(self.cfg.phase1_long_horizon_segments) > 1 and _phase1_is_long_horizon_step(
+            step_idx, int(self.cfg.phase1_long_horizon_every), int(self.cfg.seed)
+        )
+
     def _phase1_long_horizon_segments_for_step(self, step_idx: int) -> int:
-        ev = int(self.cfg.phase1_long_horizon_every)
-        segs = int(self.cfg.phase1_long_horizon_segments)
-        if ev > 0 and segs > 1 and int(step_idx) > 0 and (int(step_idx) % ev == 0):
-            return segs
+        if self._phase1_is_long_horizon_step(step_idx):
+            return int(self.cfg.phase1_long_horizon_segments)
         return 1
 
     def _phase1_episode_steps_for_step(self, step_idx: int) -> int:
