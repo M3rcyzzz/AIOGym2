@@ -454,8 +454,8 @@ def test_558_zero_frozen_benchmark_hash_drift() -> None:
         "shift-12x5": "42d77fd9e4bd0d5af860300b0e1450ed92baa827d4a75462872aa326b62ef594",
         "fault-12x5": "5ea2045c29f78841c0ee51b256fa2278f9b521ca31ec3d4e210178492698a039",
         "unpaired-12x5": "62e4b9ea279c52313d3ccb493cfd343bd8cb3ea43f5e89c7e7b1542037716d14",
-        "mech-heldout": "b7b9c4a1d543aa7538b0818655d8c0e0e7fd7376486b12d46ab254aaa25a1702",
-        "mech-industrial": "ea77f3a58cce69a9bc269cbb1c3fcd783fad934f770fa2b7f6be5ab9402a2c63",
+        "mech-heldout": "5593a0c76eb808a45c05756911af331567d87f6814415e73a327f913504cc13a",
+        "mech-industrial": "f77ba39b1cfcbf4d497193cb054a037b3926f356b1b0a2b11830b8fc1d40338d",
     }
     for name, exp_sha in expected.items():
         bs = build_suite_batches(name, n_units=4, n_windows=1)
@@ -463,7 +463,7 @@ def test_558_zero_frozen_benchmark_hash_drift() -> None:
         assert got == exp_sha, f"Frozen benchmark hash drift on {name}: expected {exp_sha}, got {got}"
 
     b_ex = build_mech(8, seed=0, plants=["excstr"], permute_slots=False)
-    assert compute_batch_sha256([b_ex]) == "73024db61d1a97e6e17286293464d6ec15e4cb17a496f40943c90be745426651"
+    assert compute_batch_sha256([b_ex]) == "e450d54b352d1f04ca8fe561700b402cc278ae512cbc57bf10563010ba5b30c5"
 
 
 def test_issue_554_hflash_arena_reuses_hflash_viol_when_preserve_track_limits_true() -> None:

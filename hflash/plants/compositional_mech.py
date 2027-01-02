@@ -29,7 +29,14 @@ import numpy as np
 import torch
 
 from hflash.core.types import DMAX, NSEG, ProcessBatch
-from hflash.engine.expr import clamp, maximum, sqrt, tanh
+from hflash.engine.expr import (
+    canonicalize_fingerprint_meta,
+    clamp,
+    maximum,
+    sqrt,
+    tanh,
+    update_hash_compiled_table,
+)
 from hflash.engine.solver import Plant
 from hflash.plants.mech_builder import PACE, build_mech
 from hflash.plants import prior as PR
@@ -719,89 +726,68 @@ def compositional_plant_fingerprint(plant: Plant) -> str:
             if "degree_sequence" in sub:
                 topo_sig["degree_sequence"] = [int(d) for d in sub["degree_sequence"]]
 
-    def _norm_num(v: Any) -> Any:
-        if isinstance(v, float):
-            if v == float("inf"):
-                return "inf"
-            if v == float("-inf"):
-                return "-inf"
-            if v != v:
-                return "nan"
-        return v
-
-    def _norm_pair(v: Any) -> Any:
-        if v is None:
-            return None
-        return [_norm_num(float(v[0])), _norm_num(float(v[1]))]
-
+    hdr_payload = dict(
+        name=str(plant.name),
+        dt=float(plant.dt),
+        time_unit=float(plant.time_unit),
+        substeps=int(plant.substeps),
+        refresh=bool(plant.refresh),
+        allow_unstable=bool(getattr(plant, "allow_unstable", False)),
+        nx=int(plant.nx),
+        nw=int(plant.nw),
+        np=int(plant.np),
+        ny=int(plant.ny),
+        xs=[
+            [str(s["name"]), float(s["lo"]), float(s["hi"]), float(s["scale"]), float(s["mass"])]
+            for s in plant.xs
+        ],
+        ws=[
+            [
+                str(w["name"]),
+                str(w["kind"]),
+                float(w["lo"]),
+                float(w["hi"]),
+                float(w["nom"]),
+                float(w.get("slew", 0.0)),
+                bool(w.get("measured", False)),
+            ]
+            for w in plant.ws
+        ],
+        ps=[
+            [str(p["name"]), float(p["nom"]), float(p["lo"]), float(p["hi"])]
+            for p in plant.ps
+        ],
+        ys=[
+            [
+                str(o["name"]),
+                None if o.get("range") is None else [None if x is None else float(x) for x in o["range"]],
+                float(o["band"]) if o.get("band") is not None else None,
+                float(o["lo"]) if o.get("lo") is not None else None,
+                float(o["hi"]) if o.get("hi") is not None else None,
+                None if o.get("target") is None else [None if x is None else float(x) for x in o["target"]],
+                None if o.get("trip") is None else (
+                    [None if x is None else float(x) for x in o["trip"]]
+                    if isinstance(o["trip"], (list, tuple))
+                    else float(o["trip"])
+                ),
+                bool(o.get("track", False)),
+                bool(o.get("integ", False)),
+                bool(o.get("dv", False)),
+            ]
+            for o in plant.ys
+        ],
+        topo=topo_sig,
+    )
     hdr = json.dumps(
-        dict(
-            name=str(plant.name),
-            dt=float(plant.dt),
-            time_unit=float(plant.time_unit),
-            substeps=int(plant.substeps),
-            refresh=bool(plant.refresh),
-            allow_unstable=bool(getattr(plant, "allow_unstable", False)),
-            nx=int(plant.nx),
-            nw=int(plant.nw),
-            np=int(plant.np),
-            ny=int(plant.ny),
-            xs=[
-                [str(s["name"]), _norm_num(float(s["lo"])), _norm_num(float(s["hi"])), float(s["scale"]), float(s["mass"])]
-                for s in plant.xs
-            ],
-            ws=[
-                [
-                    str(w["name"]),
-                    str(w["kind"]),
-                    _norm_num(float(w["lo"])),
-                    _norm_num(float(w["hi"])),
-                    _norm_num(float(w["nom"])),
-                    _norm_num(float(w.get("slew", 0.0))),
-                    bool(w.get("measured", False)),
-                ]
-                for w in plant.ws
-            ],
-            ps=[
-                [str(p["name"]), _norm_num(float(p["nom"])), _norm_num(float(p["lo"])), _norm_num(float(p["hi"]))]
-                for p in plant.ps
-            ],
-            ys=[
-                [
-                    str(o["name"]),
-                    _norm_pair(o.get("range")),
-                    _norm_num(float(o["band"])) if o.get("band") is not None else None,
-                    _norm_num(float(o["lo"])) if o.get("lo") is not None else None,
-                    _norm_num(float(o["hi"])) if o.get("hi") is not None else None,
-                    _norm_pair(o.get("target")),
-                    _norm_pair(o.get("trip")),
-                    bool(o.get("track", False)),
-                    bool(o.get("integ", False)),
-                    bool(o.get("dv", False)),
-                ]
-                for o in plant.ys
-            ],
-            topo=topo_sig,
-        ),
+        canonicalize_fingerprint_meta(hdr_payload),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     )
     h.update(hdr.encode("utf-8"))
     for kind in ("f", "fj", "y"):
-        tab = plant.table(kind)
-        h.update(kind.encode("ascii"))
-        h.update(np.ascontiguousarray(tab.count, dtype=np.int64).tobytes())
-        for op_key in sorted(tab.ops.keys()):
-            h.update(f"{op_key[0]}:{op_key[1]}".encode("ascii"))
-            for arr in tab.ops[op_key]:
-                h.update(np.ascontiguousarray(arr).tobytes())
-        for out_k in sorted(tab.outs.keys()):
-            h.update(out_k.encode("ascii"))
-            h.update(np.ascontiguousarray(tab.outs[out_k]).tobytes())
-        for idx_k in sorted(tab.idx.keys()):
-            h.update(idx_k.encode("ascii"))
-            h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
+        h.update(f"|{kind}:".encode("ascii"))
+        update_hash_compiled_table(h, plant.table(kind))
     return h.hexdigest()
 
 

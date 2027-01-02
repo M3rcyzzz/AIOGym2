@@ -25,6 +25,7 @@ import torch
 
 from hflash.bench.scale import BENCH_VERSION, dumps_strict
 from hflash.core.types import CapSpec, FaultSpec, MechGroupRuntime, ProcessBatch
+from hflash.engine.expr import canonical_float_str, update_hash_compiled_table
 from hflash.engine.solver import Mech, Plant
 
 PACK_SCHEMA: str = "aiogym-bench-pack/1.0"
@@ -186,18 +187,15 @@ def _unpack_sparse_delta(z: Any, prefix: str, desc: dict[str, Any], device: torc
 
 
 def _table_fingerprint(plants: Sequence[Plant]) -> str:
-    """Compute SHA-1 fingerprint of compiled symbolic ODE/DAE plant tables."""
+    """Compute a cross-platform canonical SHA-1 fingerprint of compiled symbolic ODE/DAE plant tables."""
     h = hashlib.sha1()
     for p in plants:
-        h.update(f"{p.name}:{p.nx}:{p.nw}:{p.np}:{p.ny}:{p.dt}:{p.time_unit}:{p.substeps}".encode())
+        dt_tag = canonical_float_str(float(p.dt))
+        tu_tag = canonical_float_str(float(p.time_unit))
+        h.update(f"{p.name}:{int(p.nx)}:{int(p.nw)}:{int(p.np)}:{int(p.ny)}:{dt_tag}:{tu_tag}:{int(p.substeps)}".encode("utf-8"))
         for kind in ("f", "y"):
-            tab = p.table(kind)
-            h.update(tab.count.tobytes())
-            for k_op in sorted(tab.ops):
-                for part in tab.ops[k_op]:
-                    h.update(np.asarray(part).tobytes())
-            for q_out in sorted(tab.outs):
-                h.update(np.asarray(tab.outs[q_out]).tobytes())
+            h.update(f"|{kind}:".encode("ascii"))
+            update_hash_compiled_table(h, p.table(kind), include_idx=False)
     return h.hexdigest()
 
 
@@ -531,6 +529,7 @@ def thaw_pack(
     plant_registry: Optional[Mapping[str, Union[Callable[[], Plant], Plant]]] = None,
     include_contrib: bool = True,
     allow_registry_override: bool = False,
+    verify_fingerprint: bool = True,
 ) -> tuple[list[ProcessBatch], dict[str, Any]]:
     """Load and verify a frozen `.npz` pack back into exact `ProcessBatch` windows."""
     p = Path(path)
@@ -557,6 +556,7 @@ def thaw_pack(
                     p,
                     device=str(dev),
                     include_contrib=include_contrib,
+                    verify_fingerprint=verify_fingerprint,
                     plant_registry=plant_registry,
                     allow_registry_override=allow_registry_override,
                 )
@@ -619,7 +619,7 @@ def thaw_pack(
                     )
                 )
             gen_needed = [pn for pn in all_mech_names if pn not in resolved_plants and pn in plant_generators]
-            if gen_needed or plant_generators:
+            if gen_needed or (verify_fingerprint and plant_generators):
                 from hflash.plants.compositional_mech import (
                     compositional_plant_fingerprint,
                     resolve_compositional_plant_from_descriptor,
@@ -629,20 +629,21 @@ def thaw_pack(
                     resolved_plants[pname] = resolve_compositional_plant_from_descriptor(
                         pname,
                         plant_generators[pname],
-                        verify_fingerprint=True,
+                        verify_fingerprint=verify_fingerprint,
                     )
-                for pname in all_mech_names:
-                    if pname in plant_generators and pname not in gen_needed:
-                        desc = plant_generators[pname]
-                        exp_sha256 = desc.get("plant_fingerprint") if isinstance(desc, Mapping) else None
-                        if not isinstance(exp_sha256, str) or len(exp_sha256.strip()) != 64:
-                            raise ValueError(f"Malformed generator descriptor plant_fingerprint for {pname!r}")
-                        got_sha256 = compositional_plant_fingerprint(resolved_plants[pname])
-                        if got_sha256.lower() != exp_sha256.strip().lower():
-                            raise ValueError(
-                                f"Compositional plant_fingerprint SHA-256 mismatch for {pname!r}: "
-                                f"pack has {exp_sha256}, resolved plant has {got_sha256}"
-                            )
+                if verify_fingerprint:
+                    for pname in all_mech_names:
+                        if pname in plant_generators and pname not in gen_needed:
+                            desc = plant_generators[pname]
+                            exp_sha256 = desc.get("plant_fingerprint") if isinstance(desc, Mapping) else None
+                            if not isinstance(exp_sha256, str) or len(exp_sha256.strip()) != 64:
+                                raise ValueError(f"Malformed generator descriptor plant_fingerprint for {pname!r}")
+                            got_sha256 = compositional_plant_fingerprint(resolved_plants[pname])
+                            if got_sha256.lower() != exp_sha256.strip().lower():
+                                raise ValueError(
+                                    f"Compositional plant_fingerprint SHA-256 mismatch for {pname!r}: "
+                                    f"pack has {exp_sha256}, resolved plant has {got_sha256}"
+                                )
 
         for w_idx, wh in enumerate(head["w"]):
             pre = f"w{w_idx}"
@@ -733,12 +734,13 @@ def thaw_pack(
             for g_idx, md in enumerate(wh["mech_groups"]):
                 gp = f"{pre}/mg{g_idx}"
                 plants: list[Plant] = [resolved_plants[pname] for pname in md["plant_names"]]
-                fp = _table_fingerprint(plants)
-                if fp != md["table_sha1"]:
-                    raise ValueError(
-                        f"Compiled mechanistic table SHA-1 mismatch for {md['plant_names']}: "
-                        f"expected {md['table_sha1']}, got {fp}"
-                    )
+                if verify_fingerprint:
+                    fp = _table_fingerprint(plants)
+                    if fp != md["table_sha1"]:
+                        raise ValueError(
+                            f"Compiled mechanistic table SHA-1 mismatch for {md['plant_names']}: "
+                            f"expected {md['table_sha1']}, got {fp}"
+                        )
                 pid = torch.from_numpy(z[f"{gp}/pid"])
                 pace = torch.from_numpy(z[f"{gp}/pace"])
                 m = Mech(

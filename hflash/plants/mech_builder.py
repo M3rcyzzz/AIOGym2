@@ -36,6 +36,7 @@ from hflash.core.types import (
     flatten_fields,
     pack_layout,
 )
+from hflash.engine.expr import canonicalize_fingerprint_meta, update_hash_compiled_table
 from hflash.engine.solver import Mech, Plant, one
 from hflash.plants import prior as PR
 from hflash.plants.registry import get_plant, pool, resolve_plants
@@ -88,46 +89,78 @@ _NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items(
 
 
 # ---------------------------------------------------------------- table SHA-1 fingerprinting
-def plant_fingerprint(plant: Plant) -> str:
-    """Compute a deterministic SHA-1 fingerprint of a symbolic `Plant` and its compiled tables."""
-    if plant in _FP_CACHE:
-        return _FP_CACHE[plant]
+def _canon_opt_num(v: Any) -> Any:
+    """Coerce an optional scalar or sequence of optional scalars to floats (preserving `None`)."""
+    if v is None:
+        return None
+    if isinstance(v, (list, tuple)):
+        return [None if x is None else float(x) for x in v]
+    return float(v)
+
+
+def _compute_plant_fingerprint(plant: Plant) -> str:
+    """Compute an uncached cross-platform canonical SHA-1 fingerprint of a symbolic `Plant`."""
     h = hashlib.sha1()
+    meta_payload = dict(
+        name=str(plant.name),
+        dt=float(plant.dt),
+        time_unit=float(plant.time_unit),
+        substeps=int(plant.substeps),
+        refresh=bool(plant.refresh),
+        nx=int(plant.nx),
+        nw=int(plant.nw),
+        np=int(plant.np),
+        ny=int(plant.ny),
+        xs=[
+            (str(s["name"]), float(s["lo"]), float(s["hi"]), float(s["scale"]), float(s["mass"]))
+            for s in plant.xs
+        ],
+        ws=[
+            (
+                str(w["name"]),
+                str(w["kind"]),
+                float(w["lo"]),
+                float(w["hi"]),
+                float(w["nom"]),
+                float(w.get("slew", 0.0)),
+                bool(w.get("measured", False)),
+            )
+            for w in plant.ws
+        ],
+        ps=[
+            (str(p["name"]), float(p["nom"]), float(p["lo"]), float(p["hi"]))
+            for p in plant.ps
+        ],
+        ys=[
+            (
+                str(o["name"]),
+                _canon_opt_num(o.get("range")),
+                _canon_opt_num(o.get("band")),
+                _canon_opt_num(o.get("lo")),
+                _canon_opt_num(o.get("hi")),
+                _canon_opt_num(o.get("trip")),
+            )
+            for o in plant.ys
+        ],
+    )
     meta_hdr = json.dumps(
-        dict(
-            name=plant.name,
-            dt=plant.dt,
-            time_unit=plant.time_unit,
-            substeps=plant.substeps,
-            refresh=plant.refresh,
-            nx=plant.nx,
-            nw=plant.nw,
-            np=plant.np,
-            ny=plant.ny,
-            xs=[(s["name"], s["lo"], s["hi"], s["scale"], s["mass"]) for s in plant.xs],
-            ws=[(w["name"], w["kind"], w["lo"], w["hi"], w["nom"], w.get("slew", 0.0), w.get("measured", False)) for w in plant.ws],
-            ps=[(p["name"], p["nom"], p["lo"], p["hi"]) for p in plant.ps],
-            ys=[(o["name"], o.get("range"), o.get("band"), o.get("lo"), o.get("hi"), o.get("trip")) for o in plant.ys],
-        ),
+        canonicalize_fingerprint_meta(meta_payload),
         sort_keys=True,
-        allow_nan=True,
+        separators=(",", ":"),
+        allow_nan=False,
     )
     h.update(meta_hdr.encode("utf-8"))
     for kind in ("f", "fj", "y"):
-        tab = plant.table(kind)
-        h.update(kind.encode("ascii"))
-        h.update(np.ascontiguousarray(tab.count, dtype=np.int64).tobytes())
-        for op_key in sorted(tab.ops.keys()):
-            h.update(f"{op_key[0]}:{op_key[1]}".encode("ascii"))
-            for arr in tab.ops[op_key]:
-                h.update(np.ascontiguousarray(arr).tobytes())
-        for out_k in sorted(tab.outs.keys()):
-            h.update(out_k.encode("ascii"))
-            h.update(np.ascontiguousarray(tab.outs[out_k]).tobytes())
-        for idx_k in sorted(tab.idx.keys()):
-            h.update(idx_k.encode("ascii"))
-            h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
-    digest = h.hexdigest()
+        h.update(f"|{kind}:".encode("ascii"))
+        update_hash_compiled_table(h, plant.table(kind))
+    return h.hexdigest()
+
+
+def plant_fingerprint(plant: Plant) -> str:
+    """Compute a deterministic cross-platform canonical SHA-1 fingerprint of a symbolic `Plant`."""
+    if plant in _FP_CACHE:
+        return _FP_CACHE[plant]
+    digest = _compute_plant_fingerprint(plant)
     _FP_CACHE[plant] = digest
     return digest
 
