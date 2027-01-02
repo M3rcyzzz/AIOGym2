@@ -10,8 +10,8 @@ modular, deploy-zero-formula `M6Policy`-compatible pure-neural architecture:
      mid-depth `MidEdgeRefiner` at `L // 2`, and weight-tied 2-iteration forward-impact
      `TwoIterLatentReadout` with plant-wide max-alarm pooling.
   3. Depth-Rebalanced Geometry + Fast-Path Pruning (Swarm O §4 Upgrade 3a/3b & PR #756):
-     - Depth-rebalanced presets (`small ~7M`, `base ~25M`, `lean ~142M`, `deep ~248M`) with
-       `head_dim = 64`, `L = 6 / 8 / 10 / 14`, and `-44%` FP32 GRU & `-32%` KV cache vs `M.6 250M`.
+     - Depth-rebalanced presets (`small ~7M`, `base ~25M`, `medium ~38M`, `lean ~141M`, `deep ~245M`) with
+       `head_dim = 64`, `L = 6 / 8 / 10 / 10 / 14`, and `-44%` FP32 GRU & `-32%` KV cache vs `M.6 250M`.
      - Zero-sync compact `Ms = M` fast-path (`compact_ms=True`) bit-close (`< 1e-5`) to `Ms = 2*M`.
      - Structural last-layer CV-tail pruning (`skip_cv_tail=True`): omits dead `blocks[L-1]`
        `m2c` weights (`M1`) and skips redundant last-layer CV SwiGLU FFN identically in `forward_seq`
@@ -109,13 +109,15 @@ def _unit_rms_edge(e_cm: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 # Depth-rebalanced presets: (d_ch, d_edge, n_layers, n_heads, d_ff), all with head_dim = 64.
 # Exact default (`clean_v2`, `selective_graph=True`, `skip_cv_tail=True`) param counts:
-#   small ->   6.96M  (d=256,  de=96,  L=6,  H=4,  H_kv=2, dff=576,  n_temp=3)
-#   base  ->  25.02M  (d=448,  de=128, L=8,  H=7,  H_kv=1, dff=1088, n_temp=4)
-#   lean  -> 140.84M  (d=1024, de=256, L=10, H=16, H_kv=4, dff=2048, n_temp=5)
-#   deep  -> 245.39M  (d=1152, de=256, L=14, H=18, H_kv=3, dff=2432, n_temp=7)
+#   small  ->   6.96M  (d=256,  de=96,  L=6,  H=4,  H_kv=2, dff=576,  n_temp=3)
+#   base   ->  25.02M  (d=448,  de=128, L=8,  H=7,  H_kv=1, dff=1088, n_temp=4)
+#   medium ->  37.97M  (d=512,  de=128, L=10, H=8,  H_kv=2, dff=1152, n_temp=5)
+#   lean   -> 140.84M  (d=1024, de=256, L=10, H=16, H_kv=4, dff=2048, n_temp=5)
+#   deep   -> 245.39M  (d=1152, de=256, L=14, H=18, H_kv=3, dff=2432, n_temp=7)
 M7_DEEP_SIZES: dict[str, tuple[int, int, int, int, int]] = {
     "small": (256, 96, 6, 4, 576),
     "base": (448, 128, 8, 7, 1088),
+    "medium": (512, 128, 10, 8, 1152),
     "lean": (1024, 256, 10, 16, 2048),
     "deep": (1152, 256, 14, 18, 2432),
 }

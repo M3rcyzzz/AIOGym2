@@ -51,7 +51,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--size", type=str, default=None, choices=tuple(M6_SIZES.keys()))
     ap.add_argument(
         "--m7-preset", type=str, default=None, choices=tuple(M7_DEEP_SIZES.keys()),
-        help="M7DeepPolicy size preset when --arch m7_deep (choices: small, base, lean, deep; default: deep)",
+        help="M7DeepPolicy size preset when --arch m7_deep (choices: small, base, medium, lean, deep; default: deep)",
     )
     ap.add_argument(
         "--max-lag", type=int, default=128,
@@ -267,10 +267,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
     ap.add_argument(
+        "--aux-coef-final", type=float, default=None,
+        help="Optional Phase 1 final aux_coef for linear decay from --aux-coef (step 1) to --aux-coef-final (phase1_iters); None keeps constant --aux-coef",
+    )
+    ap.add_argument(
         "--aux-sprof-symlog", action=argparse.BooleanOptionalAction, default=True,
         help="Apply odd-symmetric symlog() transform to aux step-response profile targets (l_sprof) so box_v2 stroke scaling stays O(1)",
     )
     ap.add_argument("--sel-bce-coef", type=float, default=0.25, help="Selective-graph softmax_sink edge routing BCE weight (default 0.25)")
+    ap.add_argument(
+        "--sel-bce-coef-final", type=float, default=None,
+        help="Optional Phase 1 final sel_bce_coef for linear decay from --sel-bce-coef (step 1) to --sel-bce-coef-final (phase1_iters); None keeps constant --sel-bce-coef",
+    )
+    ap.add_argument(
+        "--grad-share-every", type=int, default=10,
+        help="Measure shared policy-backbone gradient-norm decomposition (g_pi_share, g_norm_pi/aux/sel) on step 1 and every K Phase 1 steps (0 disables; default 10)",
+    )
     ap.add_argument("--oracle-replan-every", type=int, default=2)
     ap.add_argument("--oracle-replan-every-stu", type=int, default=1)
     ap.add_argument("--oracle-stu-dev-tol", type=float, default=0.35)
@@ -470,8 +482,11 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         update_mem_budget_units_nogc=float(args.update_mem_budget_units_nogc),
         recent_ring_size=int(args.recent_ring_size),
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)),
+        aux_coef_final=(float(args.aux_coef_final) if getattr(args, "aux_coef_final", None) is not None else None),
         aux_sprof_symlog=bool(getattr(args, "aux_sprof_symlog", True)),
         sel_bce_coef=float(args.sel_bce_coef),
+        sel_bce_coef_final=(float(args.sel_bce_coef_final) if getattr(args, "sel_bce_coef_final", None) is not None else None),
+        grad_share_every=int(getattr(args, "grad_share_every", 10)),
         oracle_replan_every=int(args.oracle_replan_every),
         oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),

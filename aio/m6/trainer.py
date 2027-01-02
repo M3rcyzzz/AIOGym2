@@ -407,8 +407,11 @@ class M6TrainConfig:
     update_mem_budget_units_nogc: float = 60_000.0
     recent_ring_size: int = 12
     aux_coef: float = 0.20
+    aux_coef_final: Optional[float] = None
     aux_sprof_symlog: bool = True
     sel_bce_coef: float = 0.25
+    sel_bce_coef_final: Optional[float] = None
+    grad_share_every: int = 10
     oracle_replan_every: int = 2
     oracle_replan_every_stu: int = 1
     oracle_stu_dev_tol: float = 0.35
@@ -663,8 +666,23 @@ class M6TrainConfig:
             raise ValueError(f"update_mem_budget_units must be >= 0, got {self.update_mem_budget_units}")
         if float(self.update_mem_budget_units_nogc) < 0.0:
             raise ValueError(f"update_mem_budget_units_nogc must be >= 0, got {self.update_mem_budget_units_nogc}")
+        if not (math.isfinite(float(self.aux_coef)) and float(self.aux_coef) >= 0.0):
+            raise ValueError(f"aux_coef must be finite and >= 0, got {self.aux_coef}")
+        if self.aux_coef_final is not None:
+            _af = float(self.aux_coef_final)
+            if not (math.isfinite(_af) and _af >= 0.0):
+                raise ValueError(f"aux_coef_final must be finite and >= 0, got {self.aux_coef_final}")
+            self.aux_coef_final = _af
         if not (math.isfinite(float(self.sel_bce_coef)) and float(self.sel_bce_coef) >= 0.0):
             raise ValueError(f"sel_bce_coef must be finite and >= 0, got {self.sel_bce_coef}")
+        if self.sel_bce_coef_final is not None:
+            _sf = float(self.sel_bce_coef_final)
+            if not (math.isfinite(_sf) and _sf >= 0.0):
+                raise ValueError(f"sel_bce_coef_final must be finite and >= 0, got {self.sel_bce_coef_final}")
+            self.sel_bce_coef_final = _sf
+        self.grad_share_every = int(self.grad_share_every)
+        if self.grad_share_every < 0:
+            raise ValueError(f"grad_share_every must be >= 0, got {self.grad_share_every}")
         self.aux_sprof_symlog = bool(self.aux_sprof_symlog)
         if not (math.isfinite(float(self.matched_wiring_swap_prob)) and 0.0 <= float(self.matched_wiring_swap_prob) <= 1.0):
             raise ValueError(f"matched_wiring_swap_prob must be in [0.0, 1.0], got {self.matched_wiring_swap_prob}")
@@ -821,6 +839,37 @@ def phase1_lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int 
         return float(base_lr)
     prog = min(1.0, max(0.0, float(s - w) / float(max(1, tot - w))))
     return float(base_lr) * (float(min_ratio) + (1.0 - float(min_ratio)) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+
+def _phase1_scheduled_coef(start: float, final: Optional[float], step: int, total_steps: int) -> float:
+    """Linear Phase 1 schedule from `start` at step 1 to `final` at `total_steps` (`final=None` returns `start`)."""
+    s0 = float(start)
+    if final is None:
+        return s0
+    sf = float(final)
+    tot = int(total_steps)
+    if tot <= 1:
+        return sf
+    prog = min(1.0, max(0.0, float(int(step) - 1) / float(tot - 1)))
+    return s0 + (sf - s0) * prog
+
+
+def _policy_term_grad_norm(
+    term: Optional[torch.Tensor],
+    policy_params: Sequence[nn.Parameter],
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Exact L2 norm `||∇_policy term||_2` on the live graph (`retain_graph=True`, zero `.item()` syncs)."""
+    sq_sum = torch.zeros((), device=device, dtype=torch.float32)
+    if term is None or (not policy_params) or (not term.requires_grad):
+        return sq_sum
+    grads = torch.autograd.grad(term, policy_params, retain_graph=True, allow_unused=True)
+    for g in grads:
+        if g is not None:
+            sq_sum = sq_sum + torch.linalg.vector_norm(g.detach(), dtype=torch.float32).square()
+    del grads
+    return sq_sum.sqrt()
 
 
 def _m6_unit_mem_cost(
@@ -2138,9 +2187,10 @@ class M6Trainer:
                 else f"AIO M.6.{int(round(self.n_params / 1e6))}M"
             )
         self.phase: Literal["phase1", "phase2"] = "phase2" if cfg.stage == "phase2" else "phase1"
+        has_p1_aux = (float(cfg.aux_coef) > 0.0) or (cfg.aux_coef_final is not None and float(cfg.aux_coef_final) > 0.0)
         self.aux_heads: Optional[M6AuxPhysicsHeads] = (
             M6AuxPhysicsHeads(self.m6_cfg.d_ch, self.m6_cfg.d_edge).to(self.device)
-            if (self.phase == "phase1" and float(cfg.aux_coef) > 0.0)
+            if (self.phase == "phase1" and has_p1_aux)
             else None
         )
         self.phase1_teacher_net: Optional[nn.Module] = None
@@ -2903,8 +2953,10 @@ class M6Trainer:
             and (_u64_float(_mix_hash(int(cfg.seed), int(step_idx), "m6_b3_fref_v1")) < float(cfg.phase1_frozen_ref_prob))
         )
         use_omni = use_omni_cfg and (not step_use_fref)
-        need_aux = ((self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)) or (
-            bool(self.m6_cfg.selective_graph) and (float(cfg.sel_bce_coef) > 0.0)
+        max_aux_c = max(float(cfg.aux_coef), float(cfg.aux_coef_final) if cfg.aux_coef_final is not None else 0.0)
+        max_sel_c = max(float(cfg.sel_bce_coef), float(cfg.sel_bce_coef_final) if cfg.sel_bce_coef_final is not None else 0.0)
+        need_aux = ((self.aux_heads is not None) and (max_aux_c > 0.0)) or (
+            bool(self.m6_cfg.selective_graph) and (max_sel_c > 0.0)
         )
         wcl_aux = bool(cfg.wired_closed_loop_aux)
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
@@ -3689,8 +3741,10 @@ class M6Trainer:
             and (_u64_float(_mix_hash(int(cfg.seed), int(step_idx), "m6_b3_fref_v1")) < float(cfg.phase1_frozen_ref_prob))
         )
         use_omni = use_omni_cfg and (not step_use_fref)
-        need_aux = ((self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)) or (
-            bool(self.m6_cfg.selective_graph) and (float(cfg.sel_bce_coef) > 0.0)
+        max_aux_c = max(float(cfg.aux_coef), float(cfg.aux_coef_final) if cfg.aux_coef_final is not None else 0.0)
+        max_sel_c = max(float(cfg.sel_bce_coef), float(cfg.sel_bce_coef_final) if cfg.sel_bce_coef_final is not None else 0.0)
+        need_aux = ((self.aux_heads is not None) and (max_aux_c > 0.0)) or (
+            bool(self.m6_cfg.selective_graph) and (max_sel_c > 0.0)
         )
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
         mm_orig = (obs0["mv_mask"].to(dev) > 0.5)
@@ -4436,8 +4490,10 @@ class M6Trainer:
         use_omni = cfg.phase1_teacher == "omniplan"
         use_priv_t = cfg.phase1_teacher == "priv_teacher"
         use_oracle = (not use_omni) and (not use_priv_t)
-        need_aux = ((self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)) or (
-            bool(self.m6_cfg.selective_graph) and (float(cfg.sel_bce_coef) > 0.0)
+        max_aux_c = max(float(cfg.aux_coef), float(cfg.aux_coef_final) if cfg.aux_coef_final is not None else 0.0)
+        max_sel_c = max(float(cfg.sel_bce_coef), float(cfg.sel_bce_coef_final) if cfg.sel_bce_coef_final is not None else 0.0)
+        need_aux = ((self.aux_heads is not None) and (max_aux_c > 0.0)) or (
+            bool(self.m6_cfg.selective_graph) and (max_sel_c > 0.0)
         )
         need_rma = use_priv_t and (self.rma_align_head is not None) and (float(cfg.rma_align_coef) > 0.0)
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
@@ -5568,15 +5624,21 @@ class M6Trainer:
             **dual_telemetry,
         }
 
-    def phase1_update(self, lr_now: float) -> dict[str, Any]:
+    def phase1_update(self, lr_now: float, step: Optional[int] = None) -> dict[str, Any]:
         """Run `updates_per_iter` MuonAdamW steps with `forward_seq` from `t=0` (`warmup_len=0` ALWAYS)."""
         with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
-            return self._phase1_update_impl(lr_now)
+            return self._phase1_update_impl(lr_now, step=step)
 
-    def _phase1_update_impl(self, lr_now: float) -> dict[str, Any]:
+    def _phase1_update_impl(self, lr_now: float, *, step: Optional[int] = None) -> dict[str, Any]:
         cfg, dev = self.cfg, self.device
-        use_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
-        use_sel_bce = bool(self.m6_cfg.selective_graph) and (float(cfg.sel_bce_coef) > 0.0)
+        step_i = int(step) if step is not None else (int(self.completed_step) + 1)
+        p1_total = max(1, int(cfg.phase1_iters))
+        aux_coef_now = _phase1_scheduled_coef(float(cfg.aux_coef), cfg.aux_coef_final, step_i, p1_total)
+        sel_bce_coef_now = _phase1_scheduled_coef(float(cfg.sel_bce_coef), cfg.sel_bce_coef_final, step_i, p1_total)
+        gs_every = int(cfg.grad_share_every)
+        do_grad_share = (gs_every > 0) and (step_i == 1 or (step_i % gs_every == 0))
+        use_aux = (self.aux_heads is not None) and (aux_coef_now > 0.0)
+        use_sel_bce = bool(self.m6_cfg.selective_graph) and (sel_bce_coef_now > 0.0)
         use_rma = (self.rma_align_head is not None) and (float(cfg.rma_align_coef) > 0.0)
         self.policy.train()
         if self.aux_heads is not None:
@@ -5595,6 +5657,10 @@ class M6Trainer:
         sel_bce_hits = 0
         pair_diff_a = pair_sgn_s = pair_sgn_n = pair_zmae_s = pair_zmae_n = pair_obs_s = pair_obs_n = 0.0
         pair_hits = 0
+        g_norm_pi_val: Optional[float] = None
+        g_norm_aux_val: Optional[float] = None
+        g_norm_sel_val: Optional[float] = None
+        g_pi_share_val: Optional[float] = None
         pair_fresh = bool(self._pair_fresh_this_step)
         self._pair_fresh_this_step = False
 
@@ -5737,6 +5803,10 @@ class M6Trainer:
             u_pd_sgn_n = z0.clone()
             u_pd_zm_s = z0.clone()
             u_pd_zm_n = z0.clone()
+            u_gpi_t = z0
+            u_gaux_t = z0
+            u_gsel_t = z0
+            grad_share_measured_u = False
             t_rel_c = torch.arange(pre, T, device=dev, dtype=torch.long) if (mb_aux or mb_sel_bce) else None
 
             for b0 in range(0, B, mb):
@@ -5889,13 +5959,22 @@ class M6Trainer:
                 else:
                     l_rma = z0
 
+                term_pi = l_pi + l_rail
+                term_aux = (aux_coef_now * w * l_aux) if (ap is not None) else None
+                term_sel = (sel_bce_coef_now * w * l_sel_bce) if (mb_sel_bce and "aux" in out) else None
                 loss_mb = (
-                    l_pi + l_rail
+                    term_pi
                     + (float(cfg.paired_recovery_diff_coef) * l_pair_diff if (is_pair_traj and has_pd and float(cfg.paired_recovery_diff_coef) > 0.0) else 0.0)
-                    + (float(cfg.aux_coef) * w * l_aux if ap is not None else 0.0)
-                    + (float(cfg.sel_bce_coef) * w * l_sel_bce if (mb_sel_bce and "aux" in out) else 0.0)
+                    + (term_aux if term_aux is not None else 0.0)
+                    + (term_sel if term_sel is not None else 0.0)
                     + (float(cfg.rma_align_coef) * w * l_rma if (mb_rma and self.rma_align_head is not None) else 0.0)
                 )
+                if do_grad_share and u_i == 0 and b0 == 0:
+                    pol_params = [p for p in self.policy.parameters() if p.requires_grad]
+                    u_gpi_t = _policy_term_grad_norm(term_pi, pol_params, device=dev)
+                    u_gaux_t = _policy_term_grad_norm(term_aux, pol_params, device=dev)
+                    u_gsel_t = _policy_term_grad_norm(term_sel, pol_params, device=dev)
+                    grad_share_measured_u = True
                 if loss_mb.requires_grad:
                     loss_mb.backward()
                     any_g = True
@@ -5912,12 +5991,19 @@ class M6Trainer:
                 u_mu_max_v, u_ag_s, u_ag_n, u_pabs_v, u_tabs_v,
                 u_asgn_s, u_asgn_n, u_sbg_s, u_sbg_n,
                 u_pds_s, u_pds_n, u_pdz_s, u_pdz_n,
+                u_gpi, u_gaux, u_gsel,
             ) = torch.stack((
                 u_tot_t, u_pi_t, u_z_t, u_aux_t, u_sel_bce_t, u_rma_t, u_pd_t,
                 u_mu_max, u_agree_s, u_agree_n, u_pabs, u_tabs,
                 u_aux_sgn_s, u_aux_sgn_n, u_sel_bg_s, u_sel_bg_n,
                 u_pd_sgn_s, u_pd_sgn_n, u_pd_zm_s, u_pd_zm_n,
+                u_gpi_t, u_gaux_t, u_gsel_t,
             )).tolist()
+            if grad_share_measured_u:
+                g_norm_pi_val = float(u_gpi)
+                g_norm_aux_val = float(u_gaux)
+                g_norm_sel_val = float(u_gsel)
+                g_pi_share_val = g_norm_pi_val / (g_norm_pi_val + g_norm_aux_val + g_norm_sel_val + 1e-12)
             mu_abs_max = max(mu_abs_max, u_mu_max_v)
             agree_s += u_ag_s; agree_n += u_ag_n
             pabs_s += u_pabs_v; tabs_s += u_tabs_v
@@ -5958,6 +6044,12 @@ class M6Trainer:
             "sign_agree": (agree_s / agree_n) if agree_n > 0.0 else None,
             "amp_ratio": (pabs_s / max(tabs_s, 1e-8)) if tabs_s > 1e-8 else 0.0,
             "aux_sign_acc": (aux_sgn_s_tot / aux_sgn_n_tot) if aux_sgn_n_tot > 0.5 else None,
+            "aux_coef_now": float(aux_coef_now),
+            "sel_bce_coef_now": float(sel_bce_coef_now),
+            "g_norm_pi": g_norm_pi_val,
+            "g_norm_aux": g_norm_aux_val,
+            "g_norm_sel": g_norm_sel_val,
+            "g_pi_share": g_pi_share_val,
             "grad_norm": gn_a / d, "kl_ema": 0.0, "t_update_s": time.perf_counter() - t0,
         }
 
@@ -7269,19 +7361,23 @@ class M6Trainer:
                     traj, cs = self.phase1_collect(step, p_stu, prefetcher=prefetcher)
                     self.cum_sim_ticks += int(cs["sim_ticks"])
                     self.recent_ring.append(traj)
-                    us = self.phase1_update(lr)
+                    us = self.phase1_update(lr, step=step)
                     row: dict[str, Any] = {
                         "step": step, "iter": step, "phase": "phase1",
                         "elapsed_s": round(self._elapsed_offset_s + (time.perf_counter() - self._t_start), 2), "ts": round(time.time(), 3),
                         "step_timers": {"t_env_s": round(cs["t_env_s"], 4), "t_rollout_s": round(cs["t_rollout_s"], 4), "t_update_s": round(us["t_update_s"], 4), "t_eval_s": 0.0},
                         "op_cost": cs["op_cost"], "loss_total": us["loss_total"],
                         "loss_pi": us["loss_pi"], "loss_aux": us["loss_aux"], "loss_rma": us["loss_rma"], "mu_abs_max": us["mu_abs_max"],
+                        "aux_coef_now": us["aux_coef_now"], "sel_bce_coef_now": us["sel_bce_coef_now"],
                         "cum_sim_ticks": int(self.cum_sim_ticks),
                         "trip_rate": cs["trip_rate"],
                         "aux_sign_acc": us["aux_sign_acc"], "kl_ema": us["kl_ema"], "grad_norm": us["grad_norm"],
                         "pi_over_z": us["pi_over_z"], "sign_agree": us["sign_agree"], "amp_ratio": us["amp_ratio"],
                         "tbh": cs["tbh"], "lr": lr, "p_student": p_stu, "domain": cs["domain"], "family": cs["family"],
                     }
+                    for _gk in ("g_norm_pi", "g_norm_aux", "g_norm_sel", "g_pi_share"):
+                        if us.get(_gk) is not None:
+                            row[_gk] = us[_gk]
                     if us.get("sel_bce") is not None:
                         row["sel_bce"] = us["sel_bce"]
                     if us.get("sel_bg_frac") is not None:
@@ -7357,11 +7453,12 @@ class M6Trainer:
                         if cs.get("b3_b_out") is not None
                         else ""
                     )
+                    gpi_s = f" gpi={100.0 * float(us['g_pi_share']):.1f}%" if us.get("g_pi_share") is not None else ""
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
                         f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{pair_s}{dual_s}{b3_s}{rma_s} "
-                        f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
+                        f"gn={us['grad_norm']:.2f}{gpi_s} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
                     )
