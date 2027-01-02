@@ -126,6 +126,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt-in Phase-1 Best-of-3 strictly causal commissioning probe + post-excitation WCL-Oracle supervision on non-quiet cold-start dual_mv/blind units (default False=100%% legacy parity; NEVER enabled on quiet plants)",
     )
     ap.add_argument(
+        "--b3-strict-cascade-visibility", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt-in Phase-1 Best-of-3 strict cascade (outer_pi_sp) visibility guard: exclude privileged WCL-Oracle on outer_pi_sp units with uncertified direction (dir_known==0) or inactive/unconfirmed write auth so only public policies compete (default False=100%% legacy parity)",
+    )
+    ap.add_argument(
         "--g4-roofline-fastpath", action="store_true", default=False,
         help="Blackwell G4 Roof-Line preset enabling --shape-bucketing --cuda-graph-rollout --b3-fastpath --compile --compact-ms (explicit --no-* overrides respected)",
     )
@@ -251,6 +255,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-batch-comp", type=int, default=24)
     ap.add_argument("--max-batch-mother", type=int, default=16)
     ap.add_argument("--episode-steps", type=int, default=192)
+    ap.add_argument(
+        "--phase1-long-horizon-every", type=int, default=0,
+        help="Run continuous multi-segment Truncated-BPTT long-horizon rollouts every K Phase-1 steps (0 disables=100%% legacy parity; e.g. 4)",
+    )
+    ap.add_argument(
+        "--phase1-long-horizon-segments", type=int, default=2,
+        help="Number of continuous episode_steps segments per Phase-1 long-horizon rollout (default 2 -> 2*192=384 ticks)",
+    )
+    ap.add_argument(
+        "--phase1-long-horizon-batch-scale", type=float, default=0.5,
+        help="Batch size multiplier in (0, 1] on Phase-1 long-horizon steps to keep control ticks/step ~constant (default 0.5)",
+    )
     ap.add_argument("--max-prehistory", type=int, default=None)
     ap.add_argument("--updates-per-iter", type=int, default=6)
     ap.add_argument("--update-micro-batch", type=int, default=16)
@@ -453,6 +469,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         cuda_graph_rollout=cuda_graph_rollout,
         b3_fastpath=b3_fastpath,
         b3_allow_cold_dual_oracle=bool(getattr(args, "b3_allow_cold_dual_oracle", False)),
+        b3_strict_cascade_visibility=bool(getattr(args, "b3_strict_cascade_visibility", False)),
         b3_all_trip_survival_tiebreak=bool(getattr(args, "b3_all_trip_survival_tiebreak", False)),
         b3_survival_margin_steps=int(getattr(args, "b3_survival_margin_steps", 16)),
         b3_survival_min_steps=int(getattr(args, "b3_survival_min_steps", 32)),
@@ -470,6 +487,9 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         max_batch_24=int(args.max_batch_24), max_batch_48=int(args.max_batch_48), max_batch_mech=int(args.max_batch_mech),
         max_batch_mech_heavy=int(args.max_batch_mech_heavy), max_batch_comp=int(args.max_batch_comp),
         max_batch_mother=int(args.max_batch_mother), episode_steps=int(args.episode_steps),
+        phase1_long_horizon_every=int(getattr(args, "phase1_long_horizon_every", 0)),
+        phase1_long_horizon_segments=int(getattr(args, "phase1_long_horizon_segments", 2)),
+        phase1_long_horizon_batch_scale=float(getattr(args, "phase1_long_horizon_batch_scale", 0.5)),
         max_prehistory=(
             int(args.max_prehistory)
             if args.max_prehistory is not None
