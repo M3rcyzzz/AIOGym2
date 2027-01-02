@@ -374,8 +374,22 @@ def test_issue_798_direct_write_point_clips_to_public_lo_hi_bounds() -> None:
     assert float(o0_c["mv_write_point_hi"][0, 0].item()) == pytest.approx(80.0, abs=1e-5)
     st_c, _ = step(b_cap, st_c, torch.tensor([[99.0, 1.0]]), 0, command_mode="absolute", calm=True)
     o1_c = observe(b_cap, st_c, 1, units="physical")
-    assert float(o1_c["mv_write_point_pos"][0, 0].item()) == pytest.approx(80.0, abs=1e-5)
-    assert float(o1_c["mv_write_point_pos"][0, 1].item()) == pytest.approx(20.0, abs=1e-5)
+    assert st_c.wiring_state is not None
+    # Enqueue & adoption strictly clip the requested target to [20.0, 80.0], while direct_actuator
+    # mv_write_point_pos stays synced to post-slew mv_pos (zero hidden windup #867).
+    assert float(st_c.wiring_state.last_sent_target_clipped[0, 0].item()) == pytest.approx(80.0, abs=1e-5)
+    assert float(st_c.wiring_state.last_sent_target_clipped[0, 1].item()) == pytest.approx(20.0, abs=1e-5)
+    assert float(st_c.wiring_state.adopted_cmd[0, 0].item()) == pytest.approx(80.0, abs=1e-5)
+    assert float(st_c.wiring_state.adopted_cmd[0, 1].item()) == pytest.approx(20.0, abs=1e-5)
+    assert float(o1_c["mv_write_point_pos"][0, 0].item()) == pytest.approx(float(o1_c["mv_pos"][0, 0].item()) * 100.0, abs=1e-4)
+    assert float(o1_c["mv_write_point_pos"][0, 1].item()) == pytest.approx(float(o1_c["mv_pos"][0, 1].item()) * 100.0, abs=1e-4)
+    for k_c in range(1, 12):
+        st_c, _ = step(b_cap, st_c, torch.tensor([[99.0, 1.0]]), k_c, command_mode="absolute", calm=True)
+    o_end_c = observe(b_cap, st_c, 12, units="physical")
+    assert float(o_end_c["mv_write_point_pos"][0, 0].item()) == pytest.approx(80.0, abs=1e-5)
+    assert float(o_end_c["mv_write_point_pos"][0, 1].item()) == pytest.approx(20.0, abs=1e-5)
+    assert float(o_end_c["mv_pos"][0, 0].item()) == pytest.approx(0.80, abs=1e-5)
+    assert float(o_end_c["mv_pos"][0, 1].item()) == pytest.approx(0.20, abs=1e-5)
 
 
 # ---------------------------------------------------------------------------

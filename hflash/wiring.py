@@ -5770,38 +5770,32 @@ def step_wired(
         `request_id < 0` is rejected at enqueue time without occupying `in_flight` (preserving
         `pending_count == 0` and atomic linked-group integrity).
 
-    Write-point bounds & slew contract (#797, #798, #839, #850):
+    Write-point bounds & slew contract (#797, #798, #839, #850, #867):
       - Upper-layer write-point clamping at both enqueue and adoption matches `mv_write_point_lo` /
         `mv_write_point_hi` identically (including task + `CapSpec` bounds on `direct_actuator` /
         `built_in_sp` / `unknown` channels intersected with explicit `sp_lo` / `sp_hi`).
+      - For `direct_actuator` / `built_in_sp` / `unknown` channels (no independent inner PI loop),
+        `ws.drive_cmd` (`mv_write_point_pos`) and `ws.effective_sp` always track `_step_unwired`'s
+        post-slew, post-limit commanded drive `next_st_base.u` (#867) whenever `FAULT_SLEW_DEGRADE`,
+        dynamic `[u_lo, u_hi]` tightening, or single-tick absolute jumps (`|target - st.u| > sl_eff`)
+        prevent reaching `drive_cmd_base` in one tick, eliminating hidden windup / post-hold phantom
+        creep and out-of-bounds write-point desync while leaving physical actuator lag (`st.ua` /
+        `st.xv`) intact inside `_step_unwired`.
       - `mv_write_point_slew` / `mv_write_point_slew_nom` cap each single delta request relative to
-        its issue base (`last_sent_base`). Under non-tightening dynamic write-point bounds (i.e.,
-        when the settling target is not re-clamped by a tighter `[mv_write_point_lo, mv_write_point_hi]`
-        interval than at issue time), consecutive adopted write-point values under `ordered_pipelined`
-        with `delay_ticks >= 1` and `no_send` differ by at most
-        `min(2 * mv_write_point_slew, mv_write_point_hi - mv_write_point_lo)` (and at most
-        `1 * mv_write_point_slew` for delta requests chained onto `last_sent_target`), while the
-        lower-layer commanded drive position `mv_pos` (distinct from actual physical feedback
-        `mv_achieved` when `mv_ach_known == 1`) obeys effective slew `<= mv_slew_nom` on every tick
-        and `<= mv_slew = min(mv_slew_nom, mv_hi - mv_lo)` whenever `mv_pos[t]` starts inside
-        `[mv_lo, mv_hi]`.
-      - Under dynamic limit tightening between issue and settlement, adoption-time re-clamping onto
-        the current tick's `[mv_write_point_lo, mv_write_point_hi]` (marking
-        `WiringSimState.last_settled_clipped == True`) can shift `mv_write_point_pos` beyond
-        `2 * mv_write_point_slew` onto the newly tightened bound even when the request was issued
-        while idle (`mv_pending_count == 0`, `mv_issue_eligible == True`) with a tiny step.
-        Conformance / acceptance MUST therefore verify the three invariants separately:
-          (a) issued command step (`|cmd_delta| <= mv_write_point_slew` at issue time),
-          (b) adoption dynamic-limit re-clamp (`mv_write_point_pos in [mv_write_point_lo, mv_write_point_hi]`
-              with `WiringSimState.last_settled_clipped == True` when tightened), and
-          (c) commanded drive slew (`mv_pos` is the public commanded drive position, distinct from
-              physical valve-stem feedback `mv_achieved` when `mv_ach_known == 1`):
-              `|mv_pos[t+1] - mv_pos[t]| <= mv_slew_nom` on every tick, and
-              `|mv_pos[t+1] - mv_pos[t]| <= mv_slew = min(mv_slew_nom, mv_hi - mv_lo)` whenever
-              `mv_pos[t]` starts inside `[mv_lo, mv_hi]` (returning from outside a dynamically
-              narrowed `[mv_lo, mv_hi]` interval moves `mv_pos` toward the interval by up to
-              effective slew `<= mv_slew_nom`, which can exceed `mv_slew` without implying physical
-              valve-stem overspeed).
+        its issue base (`last_sent_base`). Under non-tightening dynamic write-point bounds,
+        consecutive adopted write-point values under `ordered_pipelined` with `delay_ticks >= 1`
+        and `no_send` differ by at most `min(2 * mv_write_point_slew, mv_write_point_hi - mv_write_point_lo)`
+        (and at most `1 * mv_write_point_slew` for delta requests chained onto `last_sent_target`).
+        Under dynamic limit tightening between issue and settlement, adoption-time re-clamping onto
+        the current tick's `[mv_write_point_lo, mv_write_point_hi]` marks
+        `WiringSimState.last_settled_clipped == True` (on `outer_pi_sp`, `mv_write_point_pos`
+        shifts directly onto the tightened SP bound; on `direct_actuator` / `built_in_sp`, both
+        `mv_write_point_pos` and lower-layer commanded `mv_pos` return toward the tightened bounds
+        at effective slew `<= mv_slew_nom` per tick, while `adopted_cmd` records the clamped packet
+        target). Commanded drive position `mv_pos` (distinct from physical valve-stem feedback
+        `mv_achieved` when `mv_ach_known == 1`) obeys `|mv_pos[t+1] - mv_pos[t]| <= mv_slew_nom` on
+        every tick and `<= mv_slew = min(mv_slew_nom, mv_hi - mv_lo)` whenever `mv_pos[t]` starts
+        inside `[mv_lo, mv_hi]`.
     """
     from hflash.core.limits import command_bounds
     from hflash.core.step import _step_unwired
@@ -6306,7 +6300,21 @@ def step_wired(
     prev_drv_cmd = ws_drv_cmd
     prev_act_pos = ws.actual_pos if (ws.actual_pos.device == dev and ws.actual_pos.dtype == phys_dtype) else ws.actual_pos.to(dev, phys_dtype)
     next_u_p = next_st_base.u if next_st_base.u.dtype == phys_dtype else next_st_base.u.to(phys_dtype)
-    new_drive_cmd_step = torch.where(inner_pi_active | in_local_manual, next_u_p, drive_cmd_base)
+    # Sync lower-layer drive_cmd (and non-outer effective_sp) to `_step_unwired`'s post-slew,
+    # post-limit `next_st_base.u` (#867): prevents hidden windup & phantom post-hold creep under
+    # `FAULT_SLEW_DEGRADE` and prevents `mv_write_point_pos` from staying outside tightened
+    # `[u_lo, u_hi]` bounds on `direct_actuator` / `built_in_sp` channels, while preserving
+    # physical actuator lag (`st.ua` / `st.xv`) inside `_step_unwired` and avoiding 1-ULP
+    # `(/ sl_nom) * sl_nom` round-trip drift when `drive_cmd_base` is in bounds and reached.
+    eps_u = 4.0 * torch.finfo(phys_dtype).eps * torch.maximum(st_u.abs(), drive_cmd_base.abs()).clamp_min(1e-6)
+    drive_cmd_in_bounds = (drive_cmd_base >= drive_lo_norm) & (drive_cmd_base <= drive_hi_norm)
+    reached_base = drive_cmd_in_bounds & ((next_u_p - drive_cmd_base).abs() <= eps_u)
+    new_drive_cmd_step = torch.where(
+        (~inner_pi_active) & (~in_local_manual) & reached_base,
+        drive_cmd_base,
+        next_u_p,
+    )
+    new_effective_sp = torch.where(is_outer, new_effective_sp, new_drive_cmd_step)
     new_actual_pos = next_st_base.xv if next_st_base.xv.dtype == phys_dtype else next_st_base.xv.to(phys_dtype)
 
     # O(1) pure-tensor (B, nmv) factual accumulators (zero .item() / .nonzero())
@@ -6329,7 +6337,7 @@ def step_wired(
     curr_epoch_rej = rejected & epoch_ok & tag_ok
     cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd_step)
     still_in_flight = q.valid.any(dim=1)
-    resync_sent = (~auth_ok) | (curr_epoch_rej & (~still_in_flight))
+    resync_sent = (~auth_ok) | ((curr_epoch_rej | (~is_outer)) & (~still_in_flight))
     new_last_sent_target = torch.where(resync_sent, cur_adopted_norm, new_last_sent_target)
 
     new_ack_ok = accepted | (ws.last_ack_ok & (~curr_epoch_rej))
@@ -6694,7 +6702,7 @@ def compute_wired_public_obs_fields(
       - `mv_write_point_slew`           : per-request reachable write-point step cap `min(wp_slew_nom, wp_hi - wp_lo)` relative to the request's issue base (under non-tightening dynamic bounds with `ordered_pipelined` + `no_send` and `delay_ticks >= 1`, consecutive settlements differ by at most `min(2 * mv_write_point_slew, wp_hi - wp_lo)`; under dynamic limit tightening between issue and settlement, adoption re-clamping onto current `[mv_write_point_lo, mv_write_point_hi]` marks `WiringSimState.last_settled_clipped` and may exceed `2 * mv_write_point_slew` while lower-layer commanded `mv_pos` — distinct from physical feedback `mv_achieved` when `mv_ach_known == 1` — obeys effective slew `<= mv_slew_nom` on every tick and `<= mv_slew = min(mv_slew_nom, mv_hi - mv_lo)` whenever `mv_pos[t]` starts inside `[mv_lo, mv_hi]` #797, #839, #850)
       - `mv_write_point_slew_nom`       : per-request nominal action=1.0 write-point step `slew * write_scale`
       - `mv_write_point_achieved`       : achieved readback in exact write-point coordinates iff the channel's readback shares the write point's own dimension (`direct_actuator`/`built_in_sp` with non-`none` readback, or `outer_pi_sp` with `sp_readback`); otherwise falls back to `mv_write_point_pos` so lower-layer valve/PID feedback is never affinely rescaled as an SP (#789)
-      - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates (matching write-point same-dim semantics #789)
+      - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates (matching write-point same-dim semantics #789; when `~prev_rb_valid_eff & curr_rb_valid & wp_ach_same_dim_b`, e.g. at `k = 0`, falls back to current readback so misaligned cold starts report zero spurious write-point achieved delta #868)
       - `mv_write_point_sp_readback`    : upper-layer SP confirmation readback in exact write-point engineering coordinates
     """
     w: Optional[CompiledWiring] = batch.wiring_spec
@@ -6812,7 +6820,11 @@ def compute_wired_public_obs_fields(
     prev_rb_w = prev_rb_val if (prev_rb_val.device == dev and prev_rb_val.dtype == work_dt) else prev_rb_val.to(dev, work_dt)
     prev_rb_valid_eff = prev_rb_valid if int(k) > 0 else torch.zeros_like(prev_rb_valid)
     wp_ach_norm = torch.where(curr_rb_valid & wp_ach_same_dim_b, curr_rb_w, wp_pos_norm)
-    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & wp_ach_same_dim_b, prev_rb_w, wp_prev_pos_norm)
+    wp_prev_ach_norm = torch.where(
+        prev_rb_valid_eff & wp_ach_same_dim_b,
+        prev_rb_w,
+        torch.where(curr_rb_valid & wp_ach_same_dim_b, curr_rb_w, wp_prev_pos_norm),
+    )
 
     if units == "normalized":
         wp_lo_n = geom["wp_lo_norm"]
