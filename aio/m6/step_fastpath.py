@@ -127,6 +127,7 @@ class StepBucketKey(NamedTuple):
     use_temporal: bool
     use_latent_coord_v2: bool
     autocast_dtype: Optional[torch.dtype] = None
+    edge_prior_mode: str = "soft_or"
 
 
 def _current_autocast_state(device: torch.device) -> tuple[bool, Optional[torch.dtype]]:
@@ -1078,6 +1079,7 @@ class CUDAGraphM6Stepper:
             use_temporal=bool(self.policy.cfg.use_temporal and self.policy.cfg.n_temp_layers > 0),
             use_latent_coord_v2=bool(self.policy.cfg.use_latent_coord_v2),
             autocast_dtype=ac_dt,
+            edge_prior_mode=str(getattr(self.policy.cfg, "edge_prior_mode", "soft_or")),
         )
 
     def reset(self, bucket_key: Optional[StepBucketKey] = None) -> None:
@@ -1160,6 +1162,7 @@ class CUDAGraphM6Stepper:
         state: Any = _UNSET,
         *,
         compact_ms: bool = False,
+        inplace_state: bool = True,
         reset_mask: Optional[torch.Tensor] = None,
         return_state: bool = True,
         clone_outputs: bool = True,
@@ -1174,16 +1177,21 @@ class CUDAGraphM6Stepper:
                 - Previous `out["state"]` returned by this stepper: continues in-place with ZERO copies.
                 - External `M6State`: loads it into the bucket's static buffers before stepping.
             compact_ms: Use compact `Ms = M` slots when True (matching `M6Policy.step`).
+            inplace_state: Accepted for drop-in `M6Policy.step` signature compatibility (always in-place).
             reset_mask: Optional `(B,)` bool mask of rows to reset in-place BEFORE this tick.
             return_state: Include `"state"` (`M6State` view, zero `.item()` sync) in output dict.
             clone_outputs: Clone static output buffers before returning (True by default for safety
                 when callers store outputs across ticks; set False for zero-allocation hot loops
                 that immediately copy outputs into a `PreallocatedRolloutFrameBuffer`).
         """
+        _ = inplace_state
         B, C, _ = cv_feat.shape
         M = mv_feat.shape[1]
         dev = cv_feat.device
         dt = cv_feat.dtype
+        # Match native BF16 shadow weights directly inside static input buffers (fused cast-on-copy, 0 temp allocs)
+        if self.policy.cv_proj.weight.dtype == torch.bfloat16 and dt == torch.float32:
+            dt = torch.bfloat16
 
         ext_state: Optional[M6State] = None
         is_single_slot = bool(getattr(self.policy.cfg, "single_slot_mv", False))
@@ -1301,6 +1309,7 @@ class M7DeepStepBucketKey(NamedTuple):
     use_temporal: bool
     use_cascaded_ms: bool
     autocast_dtype: Optional[torch.dtype] = None
+    edge_prior_mode: str = "soft_or"
 
 
 class TensorCursorRingBridgeM7Deep:
@@ -2151,6 +2160,7 @@ class CUDAGraphM7DeepStepper:
             use_temporal=bool(self.policy.cfg.use_temporal and self.policy.cfg.n_temp_layers > 0),
             use_cascaded_ms=bool(self.policy.ms_ema is not None),
             autocast_dtype=ac_dt,
+            edge_prior_mode=str(getattr(self.policy.cfg, "edge_prior_mode", "soft_or")),
         )
 
     def reset(self, bucket_key: Optional[M7DeepStepBucketKey] = None) -> None:
@@ -2228,15 +2238,20 @@ class CUDAGraphM7DeepStepper:
         state: Any = _UNSET,
         *,
         compact_ms: bool = False,
+        inplace_state: bool = True,
         reset_mask: Optional[torch.Tensor] = None,
         return_state: bool = True,
         clone_outputs: bool = True,
     ) -> dict[str, Any]:
         """Execute one zero-sync single-tick step matching `M7DeepPolicy.step(..., inplace_state=True)`."""
+        _ = inplace_state
         B, C, _ = cv_feat.shape
         M = mv_feat.shape[1]
         dev = cv_feat.device
         dt = cv_feat.dtype
+        # Match native BF16 shadow weights directly inside static input buffers (fused cast-on-copy, 0 temp allocs)
+        if self.policy.cv_proj.weight.dtype == torch.bfloat16 and dt == torch.float32:
+            dt = torch.bfloat16
 
         ext_state: Optional[M7DeepState] = None
         is_single_slot = bool(getattr(self.policy.cfg, "single_slot_mv", False))

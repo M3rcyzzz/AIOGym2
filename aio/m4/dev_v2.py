@@ -289,6 +289,8 @@ def normalize_dev_v2_controller(
     *,
     device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical",
+    use_cuda_graph: bool = False,
+    amp: bool = False,
 ) -> Any:
     """Normalize a public controller / class / `M6Policy` / factory and reject `PRIVILEGED=True`."""
     if getattr(ctl_or_factory, "PRIVILEGED", False):
@@ -299,7 +301,13 @@ def normalize_dev_v2_controller(
     if isinstance(ctl_or_factory, M7Policy):
         ctl: Any = AIOM7PublicController(ctl_or_factory.eval(), device=device, units=units)
     elif isinstance(ctl_or_factory, M6Policy):
-        ctl = AIOM6PublicController(ctl_or_factory.eval(), device=device, units=units)
+        ctl = AIOM6PublicController(
+            ctl_or_factory.eval(),
+            device=device,
+            units=units,
+            use_cuda_graph=bool(use_cuda_graph),
+            amp=bool(amp),
+        )
     elif isinstance(ctl_or_factory, type):
         ctl = ctl_or_factory()
     elif callable(ctl_or_factory) and not (
@@ -329,6 +337,8 @@ def load_dev_v2_controller(
     controller_type: Literal["auto", "m7", "m6", "m2"] = "auto",
     device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical",
+    use_cuda_graph: bool = False,
+    amp: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Load any pure-public deployable controller (`AIO M.7`, `AIO M.6`, `AIO M.2` OmniPlan, `Hold`, or plugin)."""
     modes = int(bool(ckpt)) + int(bool(hold)) + int(bool(plugin))
@@ -372,9 +382,15 @@ def load_dev_v2_controller(
 
     if controller_type in ("auto", "m6"):
         try:
-            ctl_m6 = AIOM6PublicController.from_checkpoint(p, device=device, units=units)
+            ctl_m6 = AIOM6PublicController.from_checkpoint(
+                p,
+                device=device,
+                units=units,
+                use_cuda_graph=bool(use_cuda_graph),
+                amp=bool(amp),
+            )
             return ctl_m6, {
-                "name": m6_model_name(ctl_m6.cfg),
+                "name": str(ctl_m6.checkpoint_meta.get("model_name") or m6_model_name(ctl_m6.cfg)),
                 "class": type(ctl_m6).__name__,
                 "type": "m6",
                 "source": str(p),
